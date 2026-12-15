@@ -48,6 +48,7 @@ impl From<&engenho_config::ControllersConfig> for RuntimeConfig {
             namespace: _,
             debounce_milliseconds: _,
             job_selector: _,
+            reconcilers: _,
             fallback_interval_seconds,
         } = top;
         Self {
@@ -260,6 +261,7 @@ mod tests {
             fallback_interval_seconds: 45,
             debounce_milliseconds: 100,
             job_selector: engenho_config::JobSelector::Generated,
+            reconcilers: engenho_config::ReconcilersConfig::prescribed_default(),
         };
         let runtime: RuntimeConfig = (&top).into();
         assert_eq!(runtime.default_interval, Duration::from_secs(45));

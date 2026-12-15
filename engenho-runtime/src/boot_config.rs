@@ -33,9 +33,9 @@ use engenho_config::{
     ConsistencyTierKind, ControllerEnable, ControllersConfig, CustomResourceSchema, DatapathMode,
     DeletionGeneration, EngenhoConfig, Fabric, HealthReasons, JobSelector, KubeconfigVisibility,
     KubeletAuth, KubeletBackendKind, LegacyTeiaSection, NativeCgroups, NativeFsGroup, NativeMounts,
-    NativeSecurity, NativeWorkloads, NetworkingConfig, RevoadaConfig, RuntimeConfig,
-    SchedulerConfig, SecretsAtRest, SharedCluster, StoredCrds, TlsConfig, TopologyConfig,
-    TopologyStrategyKind,
+    NativeSecurity, NativeWorkloads, NetworkingConfig, ReconcilersConfig, RevoadaConfig,
+    RuntimeConfig, SchedulerConfig, SecretsAtRest, SharedCluster, StoredCrds, TlsConfig,
+    TopologyConfig, TopologyStrategyKind,
 };
 
 use crate::health::Windows;
@@ -118,6 +118,7 @@ pub(crate) struct BootConfig {
     debounce: Duration,
     /// `controllers.job_selector`.
     pub(crate) job_selector: JobSelector,
+    pub(crate) reconcilers: ReconcilersConfig,
     /// `networking.service_cidr`.
     pub(crate) service_cidr: String,
     /// `networking.datapath_mode`.
@@ -183,6 +184,7 @@ impl BootConfig {
             fallback_interval_seconds,
             debounce_milliseconds,
             job_selector,
+            reconcilers,
         } = controllers;
 
         let NetworkingConfig {
@@ -275,6 +277,7 @@ impl BootConfig {
             fallback: Duration::from_secs(u64::from(*fallback_interval_seconds)),
             debounce: Duration::from_millis(u64::from(*debounce_milliseconds)),
             job_selector: *job_selector,
+            reconcilers: reconcilers.clone(),
             service_cidr: service_cidr.clone(),
             datapath_mode: *datapath_mode,
             not_run,

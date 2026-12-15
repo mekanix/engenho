@@ -119,6 +119,7 @@ pub mod leaf;
 pub mod mutability;
 mod networking;
 mod node_local;
+mod reconcilers;
 mod revoada;
 mod runtime;
 mod scheduler;
@@ -140,6 +141,10 @@ pub use leaf::{BadLeafPath, LeafPath};
 pub use mutability::{Anchor, InertWhy, LeafSpec, LiveEffect, Mutability, RespawnSet};
 pub use networking::{DatapathMode, NetworkingConfig, ResolvedDatapath, parse_ipv4_cidr};
 pub use node_local::{ListenerAddrRejection, LoopbackAddr, NodeLocalListener};
+pub use reconcilers::{
+    DEFAULT_BOOTSTRAP_BRANCH, DEFAULT_BOOTSTRAP_INTERVAL_SECONDS, DEFAULT_BOOTSTRAP_PATH,
+    FluxBootstrap, FluxReconciler, NixReconciler, Orphan, ReconcilersConfig,
+};
 pub use revoada::{RevoadaConfig, TopologyConfig, TopologyStrategyKind};
 pub use runtime::{
     ApiAudit, BatchProtobuf, CertRotation, ClosureLocalBuilds, CustomResourceSchema,

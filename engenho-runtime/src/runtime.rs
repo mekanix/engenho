@@ -834,7 +834,7 @@ impl Runtime {
             Mutability::Inert { .. }
             | Mutability::Live { .. }
             | Mutability::Respawn {
-                set: RespawnSet::NodeLocalListeners,
+                set: RespawnSet::NodeLocalListeners | RespawnSet::Reconcilers,
             } => true,
             Mutability::Respawn {
                 set: RespawnSet::EnabledDrivers,

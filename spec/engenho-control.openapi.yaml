@@ -1642,7 +1642,7 @@ components:
           required: [class, set]
           properties:
             class: {type: string, enum: [respawn]}
-            set: {type: string, enum: [enabled_drivers, node_local_listeners]}
+            set: {type: string, enum: [enabled_drivers, node_local_listeners, reconcilers]}
         - type: object
           required: [class]
           properties:

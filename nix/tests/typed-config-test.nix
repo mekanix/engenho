@@ -358,6 +358,36 @@ let
            ];
       got = "duplicates passed"; }
 
+    { name = "reconcilers-render-nothing-until-set";
+      ok = !((empty.controllers or { }) ? reconcilers);
+      got = builtins.toJSON empty; }
+
+    { name = "flux-reconciler-renders-its-wire-keys";
+      ok = (evalWith {
+             services.engenho.config.controllers.reconcilers = {
+               nix.enabled = false;
+               flux = {
+                 enabled = true;
+                 bootstrap = { url = "https://github.com/pleme-io/k8s"; path = "clusters/plo"; intervalSeconds = 60; };
+               };
+             };
+           }).controllers.reconcilers == {
+             nix.enabled = false;
+             flux = {
+               enabled = true;
+               bootstrap = { url = "https://github.com/pleme-io/k8s"; path = "clusters/plo"; interval_seconds = 60; };
+             };
+           };
+      got = builtins.toJSON ((evalWith {
+             services.engenho.config.controllers.reconcilers.flux.enabled = true;
+           }).controllers or { }); }
+
+    { name = "an-unknown-orphan-policy-fails-eval";
+      ok = !(builtins.tryEval (builtins.toJSON (evalWith {
+             services.engenho.config.controllers.reconcilers.nix.orphan = "prune";
+           }))).success;
+      got = "orphan = prune evaluated"; }
+
     { name = "explicit-data_dir-still-wins-on-the-hm-arm";
       ok = ((evalAsHomeManager {
              services.engenho.config.runtime.dataDir = "/tmp/elsewhere";

@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 use crate::leaf::LeafPath;
 use crate::{
     ClusterConfig, ConsistencyConfig, ControlConfig, ControlSocketConfig, ControllerEnable,
-    ControllersConfig, EngenhoConfig, LegacyTeiaSection, NetworkingConfig, RemoteControlConfig,
-    RevoadaConfig, RuntimeConfig, SchedulerConfig, SharedCluster, TlsConfig, TopologyConfig,
+    ControllersConfig, EngenhoConfig, FluxBootstrap, FluxReconciler, LegacyTeiaSection,
+    NetworkingConfig, NixReconciler, ReconcilersConfig, RemoteControlConfig, RevoadaConfig,
+    RuntimeConfig, SchedulerConfig, SharedCluster, TlsConfig, TopologyConfig,
 };
 
 /// What applying a change to one leaf does. The spellings are the control
@@ -79,6 +80,7 @@ pub enum RespawnSet {
     EnabledDrivers,
     /// The kubelet and etcd-façade listeners.
     NodeLocalListeners,
+    Reconcilers,
 }
 
 /// Why a leaf is [`Mutability::NotOverridable`].
@@ -175,6 +177,9 @@ fn build() -> Vec<LeafSpec> {
     let listeners = M::Respawn {
         set: RespawnSet::NodeLocalListeners,
     };
+    let reconcilers = M::Respawn {
+        set: RespawnSet::Reconcilers,
+    };
     let restart = M::RestartRuntime;
     let anchored = |anchor| M::NotOverridable { anchor };
 
@@ -233,6 +238,28 @@ fn build() -> Vec<LeafSpec> {
         fallback_interval_seconds => restart,
         debounce_milliseconds => restart,
         job_selector => restart,
+        reconcilers,
+    });
+    section!(
+        rows,
+        "controllers.reconcilers",
+        ReconcilersConfig { nix, flux }
+    );
+    section!(rows, "controllers.reconcilers.nix", NixReconciler {
+        enabled => reconcilers,
+        orphan => reconcilers,
+    });
+    section!(rows, "controllers.reconcilers.flux", FluxReconciler {
+        enabled => reconcilers,
+        orphan => reconcilers,
+        bootstrap,
+    });
+    section!(rows, "controllers.reconcilers.flux.bootstrap", FluxBootstrap {
+        url => reconcilers,
+        branch => reconcilers,
+        path => reconcilers,
+        interval_seconds => reconcilers,
+        secret_ref => reconcilers,
     });
     section!(rows, "controllers.enable", ControllerEnable {
         replicaset => drivers,
@@ -467,6 +494,32 @@ mod tests {
             assert_eq!(class.overridable(), overridable, "{class:?}");
             assert_eq!(class.needs_restart(), needs_restart, "{class:?}");
         }
+    }
+
+    #[test]
+    fn every_reconciler_leaf_is_taken_by_respawning_the_reconcilers() {
+        let rows: Vec<_> = leaves()
+            .iter()
+            .filter(|s| s.path.as_str().starts_with("controllers.reconcilers."))
+            .collect();
+        assert_eq!(rows.len(), 9);
+        for row in rows {
+            assert_eq!(
+                row.mutability,
+                Mutability::Respawn {
+                    set: RespawnSet::Reconcilers
+                },
+                "{}",
+                row.path
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(Mutability::Respawn {
+                set: RespawnSet::Reconcilers
+            })
+            .unwrap(),
+            serde_json::json!({"class": "respawn", "set": "reconcilers"})
+        );
     }
 
     #[test]

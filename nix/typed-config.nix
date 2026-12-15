@@ -544,6 +544,34 @@ in
         `batch.kubernetes.io/` labels. `generated` (engenho's default) is
         upstream's behaviour; `off` leaves them with their template's labels.
       '';
+      reconcilers = {
+        nix = {
+          enabled = optional types.bool ''
+            The nix reconciler: the node-manifests driver that applies `runtime.node_manifests_dir`.
+            Unset keeps engenho's default, on. Taken live: no daemon restart.
+          '';
+          orphan = optional (types.enum [ "keep" "delete" ]) ''
+            What happens to the objects the nix reconciler owns when it is turned off. `keep` (the default)
+            leaves them in place; `delete` prunes them.
+          '';
+        };
+        flux = {
+          enabled = optional types.bool ''
+            The flux reconciler: engenho serves the Flux API and reconciles it in-process
+            (docs/NATIVE-GITOPS.md). Unset keeps engenho's default, off. Taken live: no daemon restart.
+          '';
+          orphan = optional (types.enum [ "keep" "delete" ]) ''
+            What happens to the objects the flux reconciler owns when it is turned off.
+          '';
+          bootstrap = {
+            url = optional types.str "The http(s) git URL of the root GitRepository engenho upserts into flux-system.";
+            branch = optional types.str "Its branch (Flux's default, master, when unset).";
+            path = optional types.str "The path of the root Kustomization inside the repository.";
+            intervalSeconds = optional types.ints.positive "How often the root source and Kustomization reconcile.";
+            secretRef = optional types.str "A Secret in flux-system holding `username` and `password` for the URL.";
+          };
+        };
+      };
     };
 
     consistency.defaultTier = optional
@@ -796,6 +824,17 @@ in
         fallback_interval_seconds = cfg.controllers.fallbackIntervalSeconds;
         debounce_milliseconds = cfg.controllers.debounceMilliseconds;
         job_selector = cfg.controllers.jobSelector;
+        reconcilers = {
+          nix = { inherit (cfg.controllers.reconcilers.nix) enabled orphan; };
+          flux = {
+            inherit (cfg.controllers.reconcilers.flux) enabled orphan;
+            bootstrap = {
+              inherit (cfg.controllers.reconcilers.flux.bootstrap) url branch path;
+              interval_seconds = cfg.controllers.reconcilers.flux.bootstrap.intervalSeconds;
+              secret_ref = cfg.controllers.reconcilers.flux.bootstrap.secretRef;
+            };
+          };
+        };
       };
       consistency.default_tier = cfg.consistency.defaultTier;
       networking = {

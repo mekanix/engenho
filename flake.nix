@@ -117,6 +117,18 @@
           inherit (testsCargo) nativeBuildInputs buildInputs;
         };
       }).checks.${system}.tests;
+      gitopsTests = system: (substrate.rust.workspace {
+        src = ./.;
+        inherit prose;
+        member = "engenho";
+        tests.cargo = {
+          runs = [
+            { args = [ "-p" "engenho-config" "--no-fail-fast" ]; }
+            { args = [ "-p" "engenho-runtime" "--lib" "--no-fail-fast" ]; }
+          ];
+          inherit (testsCargo) nativeBuildInputs buildInputs;
+        };
+      }).checks.${system}.tests;
       propertyStressTests = system: (substrate.rust.workspace {
         src = ./.;
         inherit prose;
@@ -409,6 +421,7 @@
           };
           flake-surface = flakeSurface system;
           property-stress = propertyStressTests system;
+          gitops = gitopsTests system;
         } // lib.optionalAttrs (lib.hasSuffix "-linux" system) {
           crd-schema-oracle = crdSchemaOracleTests system;
         } // lib.optionalAttrs (builtins.elem system blueComponentSystems) {

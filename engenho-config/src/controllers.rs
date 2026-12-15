@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use shikumi::TieredConfig;
 
 use crate::error::ConfigError;
+use crate::reconcilers::ReconcilersConfig;
 
 /// Controllers config — per-controller enable toggles + runtime
 /// tunables.
@@ -23,6 +24,8 @@ pub struct ControllersConfig {
     /// YAML written before this key existed still parses (generated).
     #[serde(default)]
     pub job_selector: JobSelector,
+    #[serde(default)]
+    pub reconcilers: ReconcilersConfig,
 }
 
 /// Whether a Job without `spec.manualSelector: true` gets upstream's
@@ -153,6 +156,7 @@ impl TieredConfig for ControllersConfig {
             fallback_interval_seconds: 0,
             debounce_milliseconds: 0,
             job_selector: JobSelector::Generated,
+            reconcilers: ReconcilersConfig::bare(),
         }
     }
 
@@ -178,6 +182,7 @@ impl TieredConfig for ControllersConfig {
             fallback_interval_seconds: 30,
             debounce_milliseconds: 50,
             job_selector: JobSelector::Generated,
+            reconcilers: ReconcilersConfig::prescribed_default(),
         }
     }
 
@@ -200,6 +205,7 @@ impl TieredConfig for ControllersConfig {
                 self.debounce_milliseconds
             },
             job_selector: self.job_selector,
+            reconcilers: self.reconcilers,
         }
     }
 }
@@ -217,7 +223,7 @@ impl ControllersConfig {
                 reason: "fallback interval must be > 0".into(),
             });
         }
-        Ok(())
+        self.reconcilers.validate()
     }
 }
 
