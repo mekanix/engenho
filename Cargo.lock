@@ -2136,6 +2136,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "engenho-gitops"
+version = "0.53.197"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "gix",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "engenho-kube-client"
 version = "0.53.197"
 dependencies = [

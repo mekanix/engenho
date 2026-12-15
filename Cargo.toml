@@ -32,6 +32,7 @@ members = [
   "engenho-etcd",
   "engenho-serve",
   "engenho-oracle",
+  "engenho-gitops",
   "engenho-control-types",
   "engenho-control-server",
   "engenho-control-client",
@@ -70,6 +71,7 @@ engenho-control-types  = { path = "engenho-control-types", version = "0.53.197" 
 engenho-control-server = { path = "engenho-control-server", version = "0.53.197" }
 engenho-control-client = { path = "engenho-control-client", version = "0.53.197" }
 engenho-unit           = { path = "engenho-unit", version = "0.53.197" }
+engenho-gitops         = { path = "engenho-gitops", version = "0.53.197" }
 engenho-runtime        = { path = "engenho-runtime", version = "0.53.197" }
 engenho-scheduler      = { path = "engenho-scheduler", version = "0.53.197" }
 engenho-controllers    = { path = "engenho-controllers", version = "0.53.197" }

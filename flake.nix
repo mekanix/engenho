@@ -124,6 +124,7 @@
         tests.cargo = {
           runs = [
             { args = [ "-p" "engenho-config" "--no-fail-fast" ]; }
+            { args = [ "-p" "engenho-gitops" "--all-features" "--no-fail-fast" ]; }
             { args = [ "-p" "engenho-runtime" "--lib" "--no-fail-fast" ]; }
           ];
           inherit (testsCargo) nativeBuildInputs buildInputs;
