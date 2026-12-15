@@ -4210,12 +4210,24 @@ impl Parts {
             // router and prune what is no longer declared. It reads nothing
             // from the store — the directory is polled by its fallback tick
             // (`Windows::of_child`).
-            Driver::NodeManifests => self.watch(
-                driver,
-                crate::node_manifests::NodeManifestsController::new(
+            Driver::NodeManifests => {
+                let controller = crate::node_manifests::NodeManifestsController::new(
                     self.boot.node_manifests_dir.clone(),
                     &self.boot.data_dir,
                     self.router.clone(),
+                );
+                if self.boot.reconcilers.nix.enabled {
+                    self.watch(driver, controller)
+                } else {
+                    self.watch(driver, controller.withdrawn())
+                }
+            }
+            Driver::Flux => self.watch(
+                driver,
+                crate::flux::FluxController::new(
+                    &self.boot.data_dir,
+                    self.router.clone(),
+                    self.boot.reconcilers.flux.clone(),
                 ),
             ),
             Driver::CertRenewal => self.watch(driver, self.cert_renewal.clone()),
@@ -5070,6 +5082,7 @@ mod tests {
         cfg.controllers.fallback_interval_seconds = 1;
         cfg.controllers.debounce_milliseconds = 20;
         cfg.controllers.enable.hpa = true;
+        cfg.controllers.reconcilers.flux.enabled = true;
         // Ephemeral ports for both listeners: parallel tests (or a real
         // engenho on this host) holding :10250 / :2379 would otherwise halt
         // them, and the child tests below assert that they serve.
@@ -5111,11 +5124,12 @@ mod tests {
         // driver set — which is what added served_capability, then
         // volume_snapshot (19 → 20), then pvc_protection (20 → 21, W9),
         // node_manifests (21 → 22), node_lifecycle (22 → 23), and hpa
-        // (23 → 24, LEAVES.md EH1), and cert_renewal (24 → 25).
+        // (23 → 24, LEAVES.md EH1), cert_renewal (24 → 25), and flux
+        // (25 → 26, NATIVE-GITOPS.md).
         // Every driver in the catalog is on in this config, so it is also the
         // catalog's size.
-        assert_eq!(running_drivers(&rt), 25);
-        assert_eq!(Driver::ALL.len(), 25);
+        assert_eq!(running_drivers(&rt), 26);
+        assert_eq!(Driver::ALL.len(), 26);
         rt.shutdown().await.unwrap();
     }
 
@@ -5465,11 +5479,11 @@ mod tests {
     #[tokio::test]
     async fn disabling_service_routing_drops_one_driver() {
         // Gating works: turning off enable.service_routing removes exactly
-        // one spawned driver (25 → 24).
+        // one spawned driver (26 → 25).
         let mut cfg = ephemeral_test_config();
         cfg.controllers.enable.service_routing = false;
         let rt = Runtime::start(cfg).await.unwrap();
-        assert_eq!(running_drivers(&rt), 24);
+        assert_eq!(running_drivers(&rt), 25);
         assert!(
             rt.children()
                 .get(Child::Driver(Driver::ServiceRouting))
@@ -5546,6 +5560,7 @@ mod tests {
             Driver::NodeLifecycle => vec![file!("engenho-controllers/src/node_lifecycle.rs")],
             Driver::Kubelet => vec![file!("engenho-kubelet/src/kubelet.rs")],
             Driver::HorizontalPodAutoscaler => vec![file!("engenho-controllers/src/hpa.rs")],
+            Driver::Flux => vec![file!("engenho-runtime/src/flux.rs")],
         }
     }
 

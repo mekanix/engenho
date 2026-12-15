@@ -140,6 +140,7 @@ pub mod etcd_facade;
 pub mod layout;
 pub mod lifecycle;
 
+mod apply_router;
 mod boot_config;
 mod cert_renewal;
 mod child;
@@ -148,6 +149,7 @@ mod entropy;
 mod error;
 #[cfg(test)]
 mod fault_matrix;
+mod flux;
 mod health;
 #[cfg(test)]
 mod impl_census;

@@ -172,6 +172,7 @@ impl World {
             .to_string();
         let mut config = EngenhoConfig::prescribed_default();
         config.controllers.enable.hpa = true;
+        config.controllers.reconcilers.flux.enabled = true;
         config.runtime.kubelet_listen_addr.clone_from(&addr);
         config.runtime.etcd_listen_addr = addr;
         let boot = BootConfig::read(&config).expect("the prescribed default is run");

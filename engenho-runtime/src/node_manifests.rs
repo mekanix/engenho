@@ -74,22 +74,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
-use axum::http::{Method, Request, StatusCode, header};
-use engenho_apiserver::{PkiFile, ResourceHandler, RouterState};
+use axum::http::StatusCode;
+use engenho_apiserver::RouterState;
 use engenho_controllers::{
     Controller, ControllerError, DeclaresReads, Effect, Reads, ReconcileOutcome, ReconcileReport,
 };
+use engenho_gitops::Reconciler;
 use serde_json::Value;
-use tower::ServiceExt;
 use tracing::{debug, info, warn};
 
+use crate::apply_router::{Applier, Ownership, Query, message_of, split_api_version, stamp_owner};
+
 /// The field manager every apply names.
-pub(crate) const FIELD_MANAGER: &str = "engenho-node-manifests";
+pub(crate) const FIELD_MANAGER: &str = Reconciler::Nix.field_manager();
 /// The label every applied object carries, and the one prune selects on.
-pub(crate) const DECLARED_BY_LABEL: &str = "engenho.pleme.io/declared-by";
+pub(crate) const DECLARED_BY_LABEL: &str = engenho_gitops::owner::OWNER_LABEL;
 /// [`DECLARED_BY_LABEL`]'s value.
-pub(crate) const DECLARED_BY_VALUE: &str = "node-manifests";
+pub(crate) const DECLARED_BY_VALUE: &str = Reconciler::Nix.label_value();
 /// The annotation naming the file that declared an object.
 pub(crate) const DECLARED_IN_ANNOTATION: &str = "engenho.pleme.io/declared-in";
 
@@ -98,9 +99,6 @@ pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// How long an unchanged, cleanly applied directory goes without being
 /// re-applied and re-pruned.
 pub(crate) const RESYNC_INTERVAL: Duration = Duration::from_secs(300);
-
-/// The largest response body read back from the router.
-const RESPONSE_LIMIT: usize = 64 * 1024 * 1024;
 
 /// What one pass could not do, per file or per object. Rendered once, here.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +145,11 @@ pub enum NodeManifestError {
         key: Box<ObjectKey>,
         status: u16,
         message: String,
+    },
+    Owned {
+        key: Box<ObjectKey>,
+        file: String,
+        by: Reconciler,
     },
 }
 
@@ -206,6 +209,11 @@ impl fmt::Display for NodeManifestError {
                 status,
                 message,
             } => write!(f, "prune of {key} answered {status}: {message}"),
+            Self::Owned { key, file, by } => write!(
+                f,
+                "{file} declares {key}, which the {by} reconciler applied first and owns; \
+                 left to it (an OwnershipConflict event is on the object)"
+            ),
         }
     }
 }
@@ -244,11 +252,6 @@ pub struct RawObject {
     pub namespace: Option<String>,
     pub name: String,
     pub body: Value,
-}
-
-/// `apiVersion` split into its group and version (`v1` is the core group).
-fn split_api_version(api_version: &str) -> (&str, &str) {
-    api_version.rsplit_once('/').unwrap_or(("", api_version))
 }
 
 /// Split one file into its objects. Empty documents (a trailing `---`, a
@@ -379,58 +382,6 @@ pub fn scan_dir(dir: &Path) -> Result<Scan, NodeManifestError> {
     })
 }
 
-/// A REST address on this apiserver, rendered once.
-struct ApiPath<'a> {
-    group: &'a str,
-    version: &'a str,
-    plural: &'a str,
-    namespace: Option<&'a str>,
-    name: Option<&'a str>,
-}
-
-impl fmt::Display for ApiPath<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.group.is_empty() {
-            write!(f, "/api/{}", self.version)?;
-        } else {
-            write!(f, "/apis/{}/{}", self.group, self.version)?;
-        }
-        if let Some(ns) = self.namespace {
-            write!(f, "/namespaces/{ns}")?;
-        }
-        write!(f, "/{}", self.plural)?;
-        if let Some(name) = self.name {
-            write!(f, "/{name}")?;
-        }
-        Ok(())
-    }
-}
-
-/// A request's query string, rendered once.
-enum Query {
-    /// The apply parameters.
-    Apply,
-    /// The prune list selector.
-    Declared,
-    /// None.
-    Bare,
-}
-
-impl fmt::Display for Query {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Apply => write!(f, "?fieldManager={FIELD_MANAGER}&force=true"),
-            // `/` is a legal query character; `=` inside a selector value is
-            // what the apiserver parses, so the selector needs no escaping.
-            Self::Declared => write!(
-                f,
-                "?labelSelector={DECLARED_BY_LABEL}%3D{DECLARED_BY_VALUE}"
-            ),
-            Self::Bare => Ok(()),
-        }
-    }
-}
-
 /// What one pass did.
 #[derive(Debug, Default)]
 pub(crate) struct PassReport {
@@ -456,9 +407,8 @@ struct Memory {
 /// The `node-manifests` controller.
 pub struct NodeManifestsController {
     dir: PathBuf,
-    token_path: PathBuf,
-    state: RouterState,
-    router: axum::Router,
+    applier: Applier,
+    withdrawn: bool,
     memory: Mutex<Option<Memory>>,
 }
 
@@ -469,64 +419,37 @@ impl NodeManifestsController {
     pub fn new(dir: PathBuf, data_dir: &Path, state: RouterState) -> Self {
         Self {
             dir,
-            token_path: PkiFile::AdminToken.path(data_dir),
-            router: engenho_apiserver::build(state.clone()),
-            state,
+            applier: Applier::new(data_dir, state),
+            withdrawn: false,
             memory: Mutex::new(None),
         }
     }
 
-    /// The handler serving `api_version` + `kind`, if any.
-    fn handler(
-        &self,
-        api_version: &str,
-        kind: &str,
-    ) -> Option<std::sync::Arc<dyn ResourceHandler>> {
-        let (group, version) = split_api_version(api_version);
-        self.state
-            .handler_set()
-            .into_iter()
-            .find(|h| h.group() == group && h.version() == version && h.kind() == kind)
+    #[must_use]
+    pub(crate) fn withdrawn(mut self) -> Self {
+        self.withdrawn = true;
+        self
     }
 
-    async fn send(
-        &self,
-        token: &str,
-        method: Method,
-        uri: String,
-        body: Option<Vec<u8>>,
-    ) -> (StatusCode, Value) {
-        let mut request = Request::builder()
-            .method(method)
-            .uri(uri)
-            .header(header::AUTHORIZATION, ["Bearer ", token].concat());
-        if body.is_some() {
-            request = request.header(header::CONTENT_TYPE, "application/apply-patch+yaml");
+    pub(crate) fn scan(&self) -> Result<Scan, NodeManifestError> {
+        if self.withdrawn {
+            Ok(Scan {
+                fingerprint: blake3::hash(b"withdrawn"),
+                files: Vec::new(),
+            })
+        } else {
+            scan_dir(&self.dir)
         }
-        let request = match request.body(body.map_or_else(Body::empty, Body::from)) {
-            Ok(request) => request,
-            Err(e) => return (StatusCode::BAD_REQUEST, Value::String(e.to_string())),
-        };
-        let response = match self.router.clone().oneshot(request).await {
-            Ok(response) => response,
-            Err(never) => match never {},
-        };
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), RESPONSE_LIMIT)
-            .await
-            .unwrap_or_default();
-        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        (status, value)
     }
 
     /// One full pass over `scan`: apply, then prune.
     pub(crate) async fn pass(&self, scan: &Scan) -> PassReport {
         let mut report = PassReport::default();
-        let token = match std::fs::read_to_string(&self.token_path) {
-            Ok(token) => token.trim().to_owned(),
+        let token = match self.applier.token() {
+            Ok(token) => token,
             Err(e) => {
                 report.errors.push(NodeManifestError::Token {
-                    path: self.token_path.clone(),
+                    path: self.applier.token_path().to_owned(),
                     detail: e.to_string(),
                 });
                 return report;
@@ -564,7 +487,7 @@ impl NodeManifestsController {
         });
 
         for (file, object, mut key) in to_apply {
-            let Some(handler) = self.handler(&object.api_version, &object.kind) else {
+            let Some(handler) = self.applier.handler(&object.api_version, &object.kind) else {
                 report.errors.push(NodeManifestError::UnservedKind {
                     file: file.to_owned(),
                     api_version: object.api_version.clone(),
@@ -590,20 +513,57 @@ impl NodeManifestsController {
                 continue;
             }
             declared.insert(key.clone(), file.to_owned());
-            let body = stamped(&object.body, key.namespace.as_deref(), file);
-            let path = ApiPath {
-                group: handler.group(),
-                version: handler.version(),
-                plural: handler.plural(),
-                namespace: key.namespace.as_deref(),
-                name: Some(&key.name),
-            };
-            let (status, answer) = self
-                .send(
+            match self
+                .applier
+                .ownership(
                     &token,
-                    Method::PATCH,
-                    [path.to_string(), Query::Apply.to_string()].concat(),
-                    Some(body.to_string().into_bytes()),
+                    Reconciler::Nix,
+                    handler.as_ref(),
+                    key.namespace.as_deref(),
+                    &key.name,
+                )
+                .await
+            {
+                Ok(Ownership::Take(_)) => {}
+                Ok(Ownership::Refuse { by, object }) => {
+                    let error = NodeManifestError::Owned {
+                        key: Box::new(key),
+                        file: file.to_owned(),
+                        by,
+                    };
+                    self.applier
+                        .event(
+                            &token,
+                            &object,
+                            true,
+                            engenho_gitops::Reason::OwnershipConflict.as_str(),
+                            &error.to_string(),
+                            "node-manifests",
+                            &crate::apply_router::now(),
+                        )
+                        .await;
+                    report.errors.push(error);
+                    continue;
+                }
+                Err((status, message)) => {
+                    report.errors.push(NodeManifestError::Apply {
+                        key: Box::new(key),
+                        status: status.as_u16(),
+                        message,
+                    });
+                    continue;
+                }
+            }
+            let body = stamped(&object.body, key.namespace.as_deref(), file);
+            let (status, answer) = self
+                .applier
+                .apply(
+                    &token,
+                    Reconciler::Nix,
+                    handler.as_ref(),
+                    key.namespace.as_deref(),
+                    &key.name,
+                    &body,
                 )
                 .await;
             if status.is_success() {
@@ -631,43 +591,26 @@ impl NodeManifestsController {
         report: &mut PassReport,
     ) {
         let mut seen: BTreeSet<ObjectKey> = BTreeSet::new();
-        let mut handlers = self.state.handler_set();
-        handlers.sort_by(|a, b| {
-            (a.group(), a.version(), a.plural()).cmp(&(b.group(), b.version(), b.plural()))
-        });
         // A read-only kind (`metrics.k8s.io`) holds nothing a file can
         // declare and serves no delete, so it has nothing to prune. Listing
         // it is not free either: the first NodeMetrics read samples the
         // node's CPU over a one-second window, which made every pass a
         // second longer on Linux.
-        for handler in handlers.into_iter().filter(|h| !h.read_only()) {
-            let list = ApiPath {
-                group: handler.group(),
-                version: handler.version(),
-                plural: handler.plural(),
-                namespace: None,
-                name: None,
+        for handler in self.applier.writable_handlers() {
+            let items = match self
+                .applier
+                .list(token, handler.as_ref(), Query::Owned(Reconciler::Nix))
+                .await
+            {
+                Ok(items) => items,
+                Err(status) => {
+                    // A kind that cannot be listed (create-only, a virtual kind)
+                    // has nothing to prune; nothing of it is deleted.
+                    debug!(kind = handler.kind(), %status, "node-manifests: kind not listable");
+                    continue;
+                }
             };
-            let (status, answer) = self
-                .send(
-                    token,
-                    Method::GET,
-                    [list.to_string(), Query::Declared.to_string()].concat(),
-                    None,
-                )
-                .await;
-            if !status.is_success() {
-                // A kind that cannot be listed (create-only, a virtual kind)
-                // has nothing to prune; nothing of it is deleted.
-                debug!(kind = handler.kind(), %status, "node-manifests: kind not listable");
-                continue;
-            }
-            let items = answer
-                .get("items")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            for item in items {
+            for item in &items {
                 let meta = item.get("metadata");
                 let text = |k: &str| meta.and_then(|m| m.get(k)).and_then(Value::as_str);
                 let labelled = meta
@@ -695,18 +638,9 @@ impl NodeManifestsController {
                     report.held.push(key);
                     continue;
                 }
-                let item_path = ApiPath {
-                    name: Some(&key.name),
-                    namespace: key.namespace.as_deref(),
-                    ..list
-                };
                 let (status, answer) = self
-                    .send(
-                        token,
-                        Method::DELETE,
-                        [item_path.to_string(), Query::Bare.to_string()].concat(),
-                        None,
-                    )
+                    .applier
+                    .delete(token, handler.as_ref(), key.namespace.as_deref(), &key.name)
                     .await;
                 if status.is_success() || status == StatusCode::NOT_FOUND {
                     report.pruned.push(key);
@@ -735,30 +669,13 @@ fn stamped(body: &Value, namespace: Option<&str>, file: &str) -> Value {
                 meta.remove("namespace");
             }
         }
-        for (field, key, value) in [
-            ("labels", DECLARED_BY_LABEL, DECLARED_BY_VALUE),
-            ("annotations", DECLARED_IN_ANNOTATION, file),
-        ] {
-            let map = meta
-                .entry(field)
-                .or_insert_with(|| Value::Object(serde_json::Map::new()));
-            if !map.is_object() {
-                *map = Value::Object(serde_json::Map::new());
-            }
-            if let Some(map) = map.as_object_mut() {
-                map.insert(key.to_owned(), Value::String(value.to_owned()));
-            }
-        }
     }
+    stamp_owner(
+        &mut body,
+        Reconciler::Nix,
+        &[("annotations", DECLARED_IN_ANNOTATION, file)],
+    );
     body
-}
-
-/// A K8s `Status` body's message, or the whole body when it has none.
-fn message_of(answer: &Value) -> String {
-    answer
-        .get("message")
-        .and_then(Value::as_str)
-        .map_or_else(|| answer.to_string(), str::to_owned)
 }
 
 /// It reads nothing from the store: its input is the directory, and what it
@@ -777,7 +694,7 @@ impl Controller for NodeManifestsController {
 
     async fn tick(&self) -> Result<ReconcileOutcome, ControllerError> {
         let mut report = ReconcileReport::default();
-        let scan = match scan_dir(&self.dir) {
+        let scan = match self.scan() {
             Ok(scan) => scan,
             Err(e) => {
                 warn!(error = %e, "node-manifests");
@@ -841,12 +758,12 @@ impl Controller for NodeManifestsController {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::time::Duration;
 
-    use engenho_apiserver::{
-        ChainAuthenticator, RbacAuthorizer, StoreRbacEnv, handlers_from_catalog,
-    };
-    use engenho_store::{InProcessRouter, StoreMesh, default_config};
+    use axum::http::Method;
+    use engenho_apiserver::PkiFile;
+    use engenho_store::StoreMesh;
+
+    use crate::apply_router::Payload;
 
     const TOKEN: &str = "node-manifests-test-admin-token";
 
@@ -923,51 +840,8 @@ mod tests {
         assert!(empty != one && one != two && two != renamed);
     }
 
-    #[test]
-    fn paths_and_queries_render_once() {
-        let core = ApiPath {
-            group: "",
-            version: "v1",
-            plural: "configmaps",
-            namespace: Some("default"),
-            name: Some("x"),
-        };
-        assert_eq!(core.to_string(), "/api/v1/namespaces/default/configmaps/x");
-        let grouped = ApiPath {
-            group: "apps",
-            version: "v1",
-            plural: "deployments",
-            namespace: None,
-            name: None,
-        };
-        assert_eq!(grouped.to_string(), "/apis/apps/v1/deployments");
-        assert_eq!(
-            Query::Apply.to_string(),
-            "?fieldManager=engenho-node-manifests&force=true"
-        );
-    }
-
-    /// A store + the router the runtime builds: the admin bearer resolves
-    /// through the real chain and authz is the real RBAC authorizer.
     async fn harness() -> (Arc<StoreMesh>, RouterState, tempfile::TempDir) {
-        let cfg = default_config("node-manifests").unwrap();
-        let store = Arc::new(
-            StoreMesh::start(1, "in-process://1".into(), InProcessRouter::new(), cfg)
-                .await
-                .unwrap(),
-        );
-        store.initialize_singleton().await.unwrap();
-        assert!(store.wait_for_leadership(Duration::from_secs(3)).await);
-        let state = RouterState::new(handlers_from_catalog(store.clone()))
-            .with_authenticator(Arc::new(ChainAuthenticator::bootstrap(Some(TOKEN.into()))))
-            .with_authorizer(Arc::new(RbacAuthorizer::new(StoreRbacEnv::new(
-                store.clone(),
-            ))));
-        let data_dir = tempfile::tempdir().unwrap();
-        let token = PkiFile::AdminToken.path(data_dir.path());
-        std::fs::create_dir_all(token.parent().unwrap()).unwrap();
-        std::fs::write(&token, TOKEN).unwrap();
-        (store, state, data_dir)
+        crate::apply_router::harness::router("node-manifests", TOKEN).await
     }
 
     fn cm(name: &str, value: &str) -> String {
@@ -982,13 +856,14 @@ mod tests {
     }
 
     async fn get(c: &NodeManifestsController, name: &str) -> (StatusCode, Value) {
-        c.send(
-            TOKEN,
-            Method::GET,
-            ["/api/v1/namespaces/default/configmaps/", name].concat(),
-            None,
-        )
-        .await
+        c.applier
+            .send(
+                TOKEN,
+                Method::GET,
+                ["/api/v1/namespaces/default/configmaps/", name].concat(),
+                None,
+            )
+            .await
     }
 
     /// Apply, change, prune — and a broken file holds its objects.
@@ -1047,14 +922,15 @@ mod tests {
 
         // 4. An object nobody labelled is never touched.
         let foreign = c
+            .applier
             .send(
                 TOKEN,
                 Method::PATCH,
                 "/api/v1/namespaces/default/configmaps/foreign?fieldManager=op".into(),
-                Some(
+                Some(Payload::Apply(
                     br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"foreign"}}"#
                         .to_vec(),
-                ),
+                )),
             )
             .await;
         assert!(foreign.0.is_success(), "{foreign:?}");

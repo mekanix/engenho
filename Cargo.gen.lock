@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "cargo_lock_sha256": "9a28824f2ca939289537dd5cb1b9895ee83ffd47061a9e53ac78af1c51c18cce",
+  "cargo_lock_sha256": "a94bede074260d5b4ba2a30ddc443e4a2e0586f8aa9228dbd3c8896ae9dbab72",
   "manifest_sha256": {
     "Cargo.toml": "be44dbcf4d422316494a3a50b8bdda071001e22e8c1580c68ea02abca8c4d886",
     "engenho-apiserver/Cargo.toml": "89b501b2a183b07826787ff15380e31638fda56d0f5a0fb2fdfddd94c9779e19",
@@ -26,7 +26,7 @@
     "engenho-mcp/Cargo.toml": "2d34bdb27493966f1ca44828393bae7c7b3efd4585e568e9a6e8f8a0b7919910",
     "engenho-oracle/Cargo.toml": "9b0da2a6c1d469c28eb0617b8d71df0b0bf6db7751596956e0bb74a6ac979984",
     "engenho-revoada/Cargo.toml": "ddc1cee69537a0bc6cbc42d785c59dbbdabdd3ec2c803248f16dfc44afdc1013",
-    "engenho-runtime/Cargo.toml": "7d9686ec87f06e1faa2d406464d373e0a1f7c71d524bfbf3c03a8f0375c74c6a",
+    "engenho-runtime/Cargo.toml": "3f93b290a7f74bd4b160483a466b2b0e956b7a44ad165aa183df6b471d91e57d",
     "engenho-scheduler/Cargo.toml": "b8e178bbb3012942524cd91c4f5e3c1160e11d2ec81eb81ce5f18bd1504426d1",
     "engenho-serve/Cargo.toml": "e91e4b03ebb3c2537969e30bce65f374c368c8e5a668006970524d2687023cd6",
     "engenho-store/Cargo.toml": "273289f403e635a092fbdc62b93cc16fb34424552154017d435e2d4da1c912d4",
@@ -8603,6 +8603,16 @@
             "tree": "target"
           },
           {
+            "name": "base64",
+            "package_key": "base64-0.22.1",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
             "name": "blake3",
             "package_key": "blake3-1.8.7",
             "kind": "normal",
@@ -8702,6 +8712,16 @@
           {
             "name": "engenho_etcd",
             "package_key": "engenho-etcd-0.53.197",
+            "kind": "normal",
+            "features": [],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "engenho_gitops",
+            "package_key": "engenho-gitops-0.53.197",
             "kind": "normal",
             "features": [],
             "uses_default_features": true,

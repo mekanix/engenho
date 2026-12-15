@@ -126,6 +126,7 @@ engenho_controllers::closed_enum! {
         NodeLifecycle,
         Kubelet,
         HorizontalPodAutoscaler,
+        Flux,
     }
 }
 
@@ -181,6 +182,7 @@ impl Driver {
             | Self::Scheduler
             | Self::ServedCapability
             | Self::NodeLifecycle
+            | Self::Flux
             | Self::HorizontalPodAutoscaler => Placement::Leader,
             Self::ServiceRouting
             | Self::Crd
@@ -224,6 +226,7 @@ impl Driver {
             Self::NodeLifecycle => "node-lifecycle",
             Self::Kubelet => "kubelet",
             Self::HorizontalPodAutoscaler => "hpa",
+            Self::Flux => "flux",
         }
     }
 
@@ -249,6 +252,7 @@ impl Driver {
             | Self::NodeLifecycle
             // Its only memory is a skip cache; losing it costs one full pass.
             | Self::NodeManifests
+            | Self::Flux
             // What it holds lives in the renewer, which a respawn keeps.
             | Self::CertRenewal => TickState::Stateless,
             // The `local` pod map lives across ticks.
@@ -301,6 +305,7 @@ impl Driver {
             | Self::NodeManifests
             | Self::CertRenewal
             | Self::NodeLifecycle
+            | Self::Flux
             | Self::Kubelet => None,
         }
     }
@@ -565,6 +570,12 @@ impl Child {
     #[must_use]
     pub(crate) fn enabled(self, boot: &BootConfig) -> bool {
         match self {
+            Self::Driver(Driver::NodeManifests) => {
+                reconciler_runs(boot.reconcilers.nix.enabled, boot.reconcilers.nix.orphan)
+            }
+            Self::Driver(Driver::Flux) => {
+                reconciler_runs(boot.reconcilers.flux.enabled, boot.reconcilers.flux.orphan)
+            }
             Self::Driver(d) => d.enabled(&boot.enable),
             Self::Listener(l) => l.enabled(boot),
             // The lease proves the kubelet alive: with no kubelet there is
@@ -582,6 +593,8 @@ impl Child {
     pub(crate) fn rebuilt_between(self, before: &BootConfig, after: &BootConfig) -> bool {
         match self {
             Self::Listener(l) => l.listen_addr(before) != l.listen_addr(after),
+            Self::Driver(Driver::NodeManifests) => before.reconcilers.nix != after.reconcilers.nix,
+            Self::Driver(Driver::Flux) => before.reconcilers.flux != after.reconcilers.flux,
             Self::Driver(_) | Self::NodeLease => false,
         }
     }
@@ -620,6 +633,7 @@ impl Child {
                 | Driver::NodeLifecycle
                 | Driver::Scheduler
                 | Driver::NetworkPolicy
+                | Driver::Flux
                 | Driver::HorizontalPodAutoscaler => Respawn::Rebuild,
                 Driver::Kubelet => {
                     Respawn::RebuildWith(&[Self::NodeLease, Self::Listener(Listener::KubeletHttp)])
@@ -633,6 +647,10 @@ impl Child {
             }
         }
     }
+}
+
+fn reconciler_runs(enabled: bool, orphan: engenho_config::Orphan) -> bool {
+    enabled || orphan == engenho_config::Orphan::Delete
 }
 
 /// How a child is brought back on its own ([`Child::respawn`]).
@@ -1367,6 +1385,38 @@ mod tests {
             Child::NodeLease.enabled(&boot),
             "a node whose kubelet runs renews its lease"
         );
+    }
+
+    #[test]
+    fn reconcilers_spawn_by_their_own_switch_and_orphan_policy() {
+        use engenho_config::Orphan;
+        let nix = Child::Driver(Driver::NodeManifests);
+        let flux = Child::Driver(Driver::Flux);
+        let today = BootConfig::prescribed();
+        assert!(nix.enabled(&today) && !flux.enabled(&today));
+
+        let mut off = BootConfig::prescribed();
+        off.reconcilers.nix.enabled = false;
+        assert!(
+            !nix.enabled(&off),
+            "nix off, orphan keep: nothing runs, nothing is pruned"
+        );
+        off.reconcilers.nix.orphan = Orphan::Delete;
+        assert!(nix.enabled(&off), "orphan delete runs it withdrawn");
+
+        let mut both = BootConfig::prescribed();
+        both.reconcilers.flux.enabled = true;
+        assert!(nix.enabled(&both) && flux.enabled(&both));
+        assert!(flux.rebuilt_between(&both, &{
+            let mut moved = both.clone();
+            moved.reconcilers.flux.bootstrap.url = "https://example.invalid/k8s".into();
+            moved
+        }));
+        assert!(!nix.rebuilt_between(&both, &{
+            let mut moved = both.clone();
+            moved.reconcilers.flux.bootstrap.url = "https://example.invalid/k8s".into();
+            moved
+        }));
     }
 
     #[test]

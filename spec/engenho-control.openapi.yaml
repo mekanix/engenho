@@ -1033,6 +1033,7 @@ components:
         - node_lifecycle
         - kubelet
         - horizontal_pod_autoscaler
+        - flux
     ChildName:
       type: string
       description: Every supervised child = every driver + every listener + the node lease.
@@ -1062,6 +1063,7 @@ components:
         - node_lifecycle
         - kubelet
         - horizontal_pod_autoscaler
+        - flux
         - kubelet_http
         - etcd_facade
         - node_lease

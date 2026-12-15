@@ -77,6 +77,7 @@ driver_names!(
     NodeLifecycle,
     Kubelet,
     HorizontalPodAutoscaler,
+    Flux,
 );
 
 /// A child's kind.

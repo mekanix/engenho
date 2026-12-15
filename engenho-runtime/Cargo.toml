@@ -39,6 +39,7 @@ engenho-apiserver   = { workspace = true }
 # is the only one holding both the apiserver's key and the kubelet.
 ed25519-dalek       = { workspace = true }
 engenho-controllers = { workspace = true }
+engenho-gitops      = { workspace = true }
 engenho-scheduler   = { workspace = true }
 axum               = { workspace = true }
 engenho-kubelet     = { workspace = true }
@@ -76,6 +77,7 @@ shikumi             = "0.1.0"
 engenho-serve       = { workspace = true }
 # The KubeletLogReader adapter implements the apiserver's async PodLogReader trait.
 async-trait         = { workspace = true }
+base64              = "0.22"
 # The node-manifests driver drives the apiserver's own router in-process
 # (`ServiceExt::oneshot`) — the path `kubectl apply --server-side` reaches.
 tower               = { workspace = true, features = ["util"] }

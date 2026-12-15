@@ -187,6 +187,7 @@ impl Windows {
             Child::Driver(Driver::NodeManifests) => {
                 self.with_fallback(crate::node_manifests::POLL_INTERVAL)
             }
+            Child::Driver(Driver::Flux) => self.with_fallback(crate::flux::POLL_INTERVAL),
             Child::NodeLease => self.node_lease(),
             Child::Driver(_) | Child::Listener(_) => self,
         }
@@ -994,6 +995,11 @@ mod tests {
                 Child::Driver(Driver::NodeManifests) => assert_eq!(
                     pulse,
                     Pulse::Ticks(w.with_fallback(crate::node_manifests::POLL_INTERVAL)),
+                    "{child}"
+                ),
+                Child::Driver(Driver::Flux) => assert_eq!(
+                    pulse,
+                    Pulse::Ticks(w.with_fallback(crate::flux::POLL_INTERVAL)),
                     "{child}"
                 ),
                 Child::Driver(_) => assert_eq!(pulse, Pulse::Ticks(w), "{child}"),
