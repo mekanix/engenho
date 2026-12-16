@@ -353,6 +353,14 @@
       withTyped = m: { imports = [ m ./nix/typed-config.nix ]; };
 
       pkgsFor = system: nixpkgs.legacyPackages.${system};
+      bluePkgsFor = system: import nixpkgs { inherit system; overlays = [ blue.overlays.default ]; };
+      criEntryPoints = { cri = ""; cri-live = "live"; cri-conformance = "conformance"; };
+      criApp = system: name: command: (bluePkgsFor system).blueApp {
+        inherit name;
+        program = ./tools/cri.b;
+        tools = with (pkgsFor system); [ openssh nix ];
+        env = { ENGENHO_CRI_COMMAND = command; };
+      };
 
       # ── One merge for every output layer ───────────────────────────────
       # The layers used to be joined with a plain `//`, which replaces an
@@ -419,6 +427,18 @@
     in
     lib.foldl' mergeOutputs { } [
       base
+
+      {
+        apps = lib.genAttrs mcpSystems (system: lib.mapAttrs (name: command: {
+          type = "app";
+          program = "${criApp system name command}/bin/${name}";
+        }) criEntryPoints);
+        checks = lib.genAttrs mcpSystems (system: {
+          cri-tool = (pkgsFor system).runCommand "engenho-cri-tool-tests" { } ''
+            ${(bluePkgsFor system).blue-with-bidamas}/bin/blue test ${./tools/cri.b} > $out
+          '';
+        });
+      }
 
       {
         packages = lib.genAttrs mcpSystems (system:

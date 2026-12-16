@@ -29,9 +29,8 @@ cargo run --bin engenho -- --help
 **Status: working, incomplete, and honest about which is which.**
 `/stats/summary` and etcd `Lease` are ABSENT. `kubectl exec` (with
 `-i`/`-t`), `attach`, `cp` and `port-forward` work over WebSocket: the
-apiserver relays to the pod's node kubelet, which streams on the native
-and podman runtimes; the CRI runtime refuses interactive streams with a
-reason. ServiceAccount-token authentication has an implementation
+apiserver relays to the pod's node kubelet, which streams on the native,
+podman and CRI runtimes. ServiceAccount-token authentication has an implementation
 with no caller. The ledger names all of it.
 
 > Internal framing, for pleme-io readers: Pangea declares the
@@ -235,7 +234,7 @@ clears? Reproduce by leaving a controller attached for hours, then plot
 | kubelet `/stats/summary`, `/metrics/*` | metrics-server, HPA | **ABSENT** |
 | Event recording | every "why did this fail" question | **PARTIAL** — typed recorder + upstream reason vocabulary landed; emission sites (kubelet/scheduler/controllers) pending |
 | `/metrics` (Prometheus) | monitoring, HPA | **SHIPPED** — Prometheus text exposition, served at `/metrics` |
-| CRI (`runtime.v1`) | runtime substitutability | **PARTIAL** — `kubelet_backend: cri` drives containerd or CRI-O over the CRI socket: volumes, pod IP, securityContext, workingDir, stdio, grace, logs, namespaces, hostPort, DNS, sysctls and imagePullSecrets reach the runtime, each held by a typed `CriGap` that refuses the backend if it reopens. Oracle: `checks.x86_64-linux.cri-vm`. Interactive exec/attach, usage and readoption are typed refusals |
+| CRI (`runtime.v1`) | runtime substitutability | **PARTIAL** — `kubelet_backend: cri` drives containerd or CRI-O over the CRI socket: volumes, pod IP, securityContext, workingDir, stdio, grace, logs, namespaces, hostPort, DNS, sysctls and imagePullSecrets reach the runtime, each held by a typed `CriGap` that refuses the backend if it reopens. Streamed exec/attach, usage (`kubectl top`), readoption across a restart and a runtime handler per class (youki) work too. Oracle: `checks.x86_64-linux.cri-vm` and `cri-vm-crio`; how to test a runtime: [docs/TESTING-A-RUNTIME.md](docs/TESTING-A-RUNTIME.md) |
 | CNI / CSI | network + storage plugins | **PARTIAL** — `engenho-cni` and `engenho-csi` implement both plugin contracts (CNI file+exec+JSON with chain ordering and `prevResult` threading; CSI Identity/Controller/Node over gRPC with the two-socket registration handshake), each differentially tested against a foreign reference plugin. Both differentials found real defects. The kubelet reaches CSI through a materializer with refusing defaults; the CNI side computes but does not install on darwin. Corrected 2026-08-30 — this row read ABSENT |
 | Validating admission webhooks | policy engines (Kyverno, Gatekeeper) | **SHIPPED** — run after mutation, may not mutate |
 | ServiceAccount tokens | every in-cluster client | **ABSENT (implementation exists, nothing calls it)** — `sa_token.rs` is 397 lines of ed25519 issue/verify with 11 passing tests and **zero non-test callers**; `authn.rs` still answers any SA-shaped bearer with `ServiceAccountUnsupported` → 401, there is no `serviceaccounts/token` subresource, and nothing projects a token into a pod. Corrected 2026-08-30 — this row read SHIPPED, which counted the code existing as the contract being met |
@@ -259,7 +258,7 @@ contracts; only the first is realised.**
 |---|---|---|---|
 | Kubernetes REST API | HTTPS :6443; JSON / protobuf; v1.34 schema | upstream `kubernetes/api/openapi-spec/v3/` | **SHIPPED** |
 | etcd v3 gRPC | Range/Put/Txn/Watch/Lease over UDS | upstream `etcd-io/etcd@v3.5/api/etcdserverpb/` | **PARTIAL** — `KV.Range` served; writes refused by design; Watch/Lease/Maintenance absent |
-| CRI v1 | gRPC client to containerd / CRI-O | upstream `kubernetes/cri-api/v1` | **PARTIAL** — client, foreign-oracle tested against containerd and CRI-O (`checks.x86_64-linux.cri-vm`); no streaming server |
+| CRI v1 | gRPC client to containerd / CRI-O | upstream `kubernetes/cri-api/v1` | **SHIPPED** — client, with a streaming client for the runtime's exec/attach server; foreign-oracle tested against containerd and CRI-O ([docs/TESTING-A-RUNTIME.md](docs/TESTING-A-RUNTIME.md)) |
 | CNI v1 | stdin JSON + ADD/DEL/CHECK/VERSION | `containernetworking/cni` spec | **ABSENT** |
 | Gateway API | v1.1 GA — GatewayClass/Gateway/HTTPRoute (M3+) | sigs.k8s.io/gateway-api | **ABSENT** |
 
