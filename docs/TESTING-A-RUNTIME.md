@@ -55,6 +55,29 @@ Every command prints one line per result, then `verdict:`, then the JSON receipt
 
 Each result names its `layer`, `runtime`, `node` and `reason`. A live result also carries `phase`, `pod_ip`, `namespace` and `cleaned`. A critest result carries `passed`, `failed`, `skipped` and every failing test by name in `failures`.
 
+## Prerequisites
+
+Every fix this function depends on lives in code or declarative config, and a test fails without it. Required: needed before the first pod on a runtime class. Feature: needed only for that feature.
+
+| Fix | Where it lives | Test that fails without it | What breaks without it | Needed |
+|---|---|---|---|---|
+| `CreateContainer` and `PullImage` carry the sandbox config | engenho `engenho-kubelet/src/cri_backend.rs`, c321438 | `create_container_and_pull_image_carry_the_config_run_pod_sandbox_got`; VM oracle | containerd and CRI-O refuse every container | Required |
+| The container log directory exists before `CreateContainer` | engenho `cri_backend.rs`, f2d1666 | `the_container_log_file_can_be_opened_once_its_directory_is_ensured`; `cri-vm-crio` | CRI-O's conmon fails every container | Required (CRI-O) |
+| `cri` admitted: every `CriGap` closed, the refusal lifted | engenho `cri_backend.rs`, `config_bridge.rs`, `engenho-config/src/runtime.rs`, 1abd771 | the `the_*_gap_is_declared_iff_*` tests; `cri_is_admitted_once_no_gap_remains` | the daemon refuses `cri` when it parses its config | Required |
+| A class names its own socket (`endpoint`) | `engenho-config/src/runtime.rs`, `config_bridge.rs`, 1abd771 | `two_cri_classes_name_two_runtime_sockets`; `a_cri_class_is_served_by_its_own_socket_and_never_by_podman` | a class could run on the wrong runtime | Required |
+| A `cri` node is preflighted on its CRI socket | `engenho-runtime/src/runtime.rs`, 1abd771 | `a_cri_node_is_preflighted_on_its_cri_socket_never_on_podman` | a `cri` node probes podman and fails or runs the wrong runtime | Required (`kubelet_backend: cri`) |
+| `emptyDir` is a host directory on a `cri` node | `engenho-runtime/src/runtime.rs`, 1d82500 | `a_cri_node_backs_empty_dir_with_a_host_directory_not_a_podman_volume` | an `emptyDir` pod resolves through podman | Required (`kubelet_backend: cri`) |
+| The daemon starts after containerd and CRI-O | engenho `flake.nix` (NixOS module), 1abd771; nix `modules/pleme/nixos/engenho-node.nix`, b305d1f68 | nix regression `engenhoStartsAfterItsRuntimes` | a boot race: the preflight finds no socket and the daemon refuses to start | Required |
+| `criRuntimes` serves the runtimes and their classes | nix `engenho-node.nix`, b305d1f68 | nix regression `classes` | no runtime class | Required |
+| One CNI bridge (`cri0`) on `criPodCidr` | nix `engenho-node.nix`, b305d1f68 | nix regression `cniBridgeOnCriPodCidr` | `RunPodSandbox` has no network | Required |
+| CNI veths keep their MAC (`05-cri-veth.link`) | nix `engenho-node.nix`, 70c5d4543 | nix regression `vethKeepsItsMac` | CRI-O pods stay Pending where udev sets `MACAddressPolicy=persistent` | Required (CRI-O) |
+| The engenho input carries the `cri` backend | nix `flake.lock` (`nix flake update engenho`), 46d0a878f | the node module's own assertion fails evaluation | the node does not build | Required |
+| Adoption across an engenho restart (labels, `AdoptsRunning`) | engenho `cri_backend.rs`, 83001ad | `a_running_container_is_adopted_and_a_stopped_one_is_not`; the conformance matrix's `cri` row; VM restart step | a restart runs a second copy of every pod | Required in production |
+| Streamed exec and attach through the runtime's streaming server | engenho `engenho-kubelet/src/cri_stream.rs`, 83001ad | the `cri_stream` tests; VM exec and attach steps | `kubectl exec` and `attach` fail on CRI pods | Feature |
+| Usage from `ContainerStats` | engenho `cri_backend.rs`, 83001ad | `usage_is_read_from_the_runtimes_container_stats`; VM `kubectl top` step | `kubectl top` has no CRI pods | Feature |
+| A class runs under a runtime handler | engenho `cri_backend.rs`, `engenho-config/src/runtime.rs`, 83001ad; nix `criHandlerClasses` | `a_sandbox_runs_under_the_backends_runtime_handler`; `a_cri_class_takes_a_runtime_handler_and_no_other_class_does`; VM youki step; nix regression `youkiIsAContainerdRuntime` | a youki class runs on the default OCI runtime | Feature |
+| critest units, their timer and the operator's start permission | nix `engenho-node.nix`, `lib/polkit-start-units.nix`, 70c5d4543 | nix regression (slice, root, socket, timer, `operatorMayStart`) | no runtime conformance results on the node | Testing |
+
 ## Known environment limits
 
 | Limit | Where | Effect |
