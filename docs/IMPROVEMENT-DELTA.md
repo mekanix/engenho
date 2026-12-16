@@ -153,9 +153,9 @@ Regenerating substrate's `patterns-full.nix` would change nothing: it lists only
 need `jobs/status` in its ClusterRole only if it were found writing batch Job
 status; nothing shows it does (pangea-01).
 
-**Contingent on a trigger that has not fired (5).** Preflight should probe a CRI
-socket once `cri_backend::UNSUPPORTED` empties — CRI is refused at config today
-(node-43, rt-48). A read-index linearizable read for `/readyz` needs more than one
+**Contingent on a trigger that has not fired (5).** Preflight probes a CRI
+socket now that `cri_backend::UNSUPPORTED` is empty (node-43, rt-48; fired and
+closed 2026-12-16). A read-index linearizable read for `/readyz` needs more than one
 voter; the store is single-voter (rt-49). The NATS listener becomes a catalog
 Child when a daemon carries `teia-nats`; none does (rt-46). HPA's scale target
 should resolve its group/version from the target's own `apiVersion` instead of
