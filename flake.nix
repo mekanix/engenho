@@ -141,6 +141,7 @@
               harnessArgs = [ "cri" "config_bridge::" "pod_volume::" "pod_sandbox::" "podman_api::" "kubelet::" "exec_channel::" ];
             }
             { args = [ "-p" "engenho-kubelet" "--test" "backend_conformance" "--no-fail-fast" ]; }
+            { args = [ "-p" "engenho-kubelet" "--test" "exec_over_a_real_socket" "--no-fail-fast" ]; }
           ];
           inherit (testsCargo) nativeBuildInputs buildInputs;
         };

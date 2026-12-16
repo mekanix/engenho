@@ -227,6 +227,32 @@ fn joined(frames: &[(u8, Vec<u8>)], channel: u8) -> String {
 }
 
 #[tokio::test]
+async fn a_session_ends_with_a_normal_close_the_v5_client_reads_as_end_of_stream() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let port = serve(dir.path()).await;
+    let (_, mut ws) = connect(
+        &format!("ws://127.0.0.1:{port}/exec/default/p/c?command=echo&command=hi&stdout=true"),
+        "v5.channel.k8s.io",
+    )
+    .await;
+    let close = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Close(frame) = msg {
+                return frame;
+            }
+        }
+        None
+    })
+    .await
+    .expect("the session ended within the deadline");
+    assert_eq!(
+        close.map(|f| f.code),
+        Some(tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal),
+        "kubectl fails an exec whose stream closes with any code but Normal"
+    );
+}
+
+#[tokio::test]
 async fn s1_s2_s3_a_command_runs_and_its_output_arrives_framed() {
     let dir = tempfile::tempdir().expect("tmp");
     let port = serve(dir.path()).await;
