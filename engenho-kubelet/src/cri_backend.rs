@@ -71,6 +71,32 @@ pub enum CriGap {
     /// `LinuxContainerSecurityContext`: `runAsUser`, dropped capabilities and
     /// a read-only root filesystem are replaced by the runtime's defaults.
     Confinement,
+    /// `workingDir` is never sent: the container runs in the image's own.
+    WorkingDir,
+    /// `stdin`, `stdinOnce` and `tty` are never sent: a container that asked
+    /// for a terminal runs without one.
+    Stdio,
+    /// Every container is stopped with a fixed 30 s window, whatever the pod's
+    /// `terminationGracePeriodSeconds`.
+    TerminationGrace,
+    /// The log file the runtime writes is never read: `kubectl logs` is
+    /// refused.
+    Logs,
+    /// `hostNetwork`, `hostPID` and `hostIPC` are never sent, and neither is
+    /// the per-container PID namespace upstream asks for: the runtime's
+    /// defaults decide which namespaces a pod shares.
+    HostNamespaces,
+    /// `hostPort` is never sent as a sandbox port mapping: nothing listens on
+    /// the host port.
+    HostPorts,
+    /// `dnsPolicy`, `dnsConfig` and `hostname` are never sent: every pod
+    /// gets the host's resolver and its own name as hostname.
+    Dns,
+    /// The pod's `sysctls` are never sent.
+    Sysctls,
+    /// Images are pulled with no credential, whatever the pod's
+    /// `imagePullSecrets` name.
+    PullAuth,
 }
 
 impl std::fmt::Display for CriGap {
@@ -79,6 +105,15 @@ impl std::fmt::Display for CriGap {
             Self::Mounts => "drops every volume mount",
             Self::PodIp => "never reports a pod IP",
             Self::Confinement => "drops the pod's securityContext",
+            Self::WorkingDir => "drops the container's workingDir",
+            Self::Stdio => "drops stdin and tty",
+            Self::TerminationGrace => "ignores terminationGracePeriodSeconds",
+            Self::Logs => "serves no container log",
+            Self::HostNamespaces => "drops hostNetwork, hostPID and hostIPC",
+            Self::HostPorts => "drops every hostPort",
+            Self::Dns => "drops dnsPolicy, dnsConfig and hostname",
+            Self::Sysctls => "drops the pod's sysctls",
+            Self::PullAuth => "pulls without imagePullSecrets",
         })
     }
 }
@@ -91,10 +126,21 @@ impl std::fmt::Display for CriGap {
 /// directions — an entry cannot outlive its gap, nor go before the gap
 /// closes. That is a CI-caught gate, not a type.
 ///
-/// Not claimed exhaustive: these are the drops that change what a Pod
-/// declared. `network_aliases` and `host_add` are podman-network concepts
-/// CRI has no field for.
-pub const UNSUPPORTED: &[CriGap] = &[CriGap::Confinement];
+/// These are the drops that change what a Pod declared, audited field by
+/// field against `ContainerConfig` and `PodSandboxConfig`. `network_aliases`
+/// and `host_add` are podman-network concepts CRI has no field for.
+pub const UNSUPPORTED: &[CriGap] = &[
+    CriGap::Confinement,
+    CriGap::WorkingDir,
+    CriGap::Stdio,
+    CriGap::TerminationGrace,
+    CriGap::Logs,
+    CriGap::HostNamespaces,
+    CriGap::HostPorts,
+    CriGap::Dns,
+    CriGap::Sysctls,
+    CriGap::PullAuth,
+];
 
 /// A NON-EMPTY set of [`CriGap`]s — what a construction refusal carries.
 ///
@@ -319,17 +365,8 @@ impl CriBackend {
         if let Some(sandbox) = self.sandboxes.lock().await.get(&key) {
             return Ok((key, sandbox.id.clone()));
         }
-        let cfg = v1::PodSandboxConfig {
-            metadata: Some(v1::PodSandboxMetadata {
-                name: key.name.clone(),
-                uid: key.uid.clone(),
-                namespace: key.namespace.clone(),
-                attempt: 0,
-            }),
-            hostname: key.name.clone(),
-            log_directory: key.log_directory(),
-            ..Default::default()
-        };
+        let host_resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+        let cfg = sandbox_config(&key, spec, &host_resolv);
         let mut rt = self.runtime().await?;
         let resp = rt
             .run_pod_sandbox(v1::RunPodSandboxRequest {
@@ -356,6 +393,19 @@ impl CriBackend {
             .await
             .insert(key.clone(), sandbox.clone());
         Ok((key, sandbox.id))
+    }
+
+    /// Record a started container against its pod.
+    async fn track(&self, container_id: &str, key: PodKey, _spec: &ContainerSpec) {
+        self.container_pod
+            .lock()
+            .await
+            .insert(container_id.to_string(), key);
+    }
+
+    /// The `StopContainer` timeout for a container, in seconds.
+    async fn stop_timeout(&self, _container_id: &str) -> i64 {
+        30
     }
 
     /// Stop and remove every sandbox that no longer has a tracked container.
@@ -435,11 +485,7 @@ impl CriBackend {
             }
             (PullPolicy::Always, _) | (PullPolicy::IfNotPresent | PullPolicy::Missing, None) => {
                 let resp = ic
-                    .pull_image(v1::PullImageRequest {
-                        image: Some(image_spec),
-                        auth: None,
-                        sandbox_config: None,
-                    })
+                    .pull_image(pull_request(spec, image_spec))
                     .await
                     .map_err(|e| KubeletError::Backend(format!("PullImage {}: {e}", spec.image)))?
                     .into_inner();
@@ -543,6 +589,50 @@ pub fn lower_mounts(
             ))),
         })
         .collect()
+}
+
+/// The `PodSandboxConfig` `RunPodSandbox` is sent for the pod `key`, read
+/// from its first container's `spec`. Pure, so what this backend asks the
+/// runtime for is readable in a test; `host_resolv` is the node's
+/// resolv.conf text.
+fn sandbox_config(key: &PodKey, spec: &ContainerSpec, host_resolv: &str) -> v1::PodSandboxConfig {
+    let _ = (spec, host_resolv);
+    v1::PodSandboxConfig {
+        metadata: Some(v1::PodSandboxMetadata {
+            name: key.name.clone(),
+            uid: key.uid.clone(),
+            namespace: key.namespace.clone(),
+            attempt: 0,
+        }),
+        hostname: key.name.clone(),
+        log_directory: key.log_directory(),
+        linux: Some(v1::LinuxPodSandboxConfig {
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// The `PullImageRequest` for `spec`'s image.
+fn pull_request(_spec: &ContainerSpec, image: v1::ImageSpec) -> v1::PullImageRequest {
+    v1::PullImageRequest {
+        image: Some(image),
+        auth: None,
+        sandbox_config: None,
+    }
+}
+
+/// Read a container's log file, as the runtime wrote it, into the text
+/// `kubectl logs` prints.
+fn read_log_file(
+    path: &std::path::Path,
+    _opts: &LogOptions,
+    _ended: bool,
+) -> Result<crate::backend::LogRead, KubeletError> {
+    Err(KubeletError::Backend(format!(
+        "CRI log reading is not implemented: the log is at {} (pending-cri: logs)",
+        path.display()
+    )))
 }
 
 /// Lower CRI's `ContainerStatus` onto the trait's.
@@ -687,10 +777,7 @@ impl ContainerRuntime for CriBackend {
         .await
         .map_err(|e| KubeletError::Backend(format!("StartContainer: {e}")))?;
 
-        self.container_pod
-            .lock()
-            .await
-            .insert(created.container_id.clone(), key);
+        self.track(&created.container_id, key, spec).await;
 
         // Read back rather than assume — the same rule podman_api follows.
         self.status(&created.container_id).await?.ok_or_else(|| {
@@ -733,7 +820,7 @@ impl ContainerRuntime for CriBackend {
             .await?
             .stop_container(v1::StopContainerRequest {
                 container_id: container_id.to_string(),
-                timeout: 30,
+                timeout: self.stop_timeout(container_id).await,
             })
             .await
         {
@@ -759,19 +846,29 @@ impl ContainerRuntime for CriBackend {
         Ok(())
     }
 
-    async fn logs(&self, container_id: &str, _opts: &LogOptions) -> Result<String, KubeletError> {
-        // ★ TYPED REFUSAL, NOT AN EMPTY STRING. CRI has no read-log RPC: the
-        // logs are a FILE at `<log_directory>/<log_path>` in a line format the
-        // kubelet must parse (`<RFC3339Nano> <stream> <F|P> <msg>`), and the
-        // parser is not written. Returning `Ok(String::new())` here would
-        // violate this trait's own stated rule — "a not-found container
-        // surfaces a typed error, never a silently-empty success" — and would
-        // present to a user as a container that produced no output.
-        Err(KubeletError::Backend(format!(
-            "CRI log reading is not implemented: logs for {container_id} live at \
-             {POD_LOG_ROOT}/<ns>_<pod>_<uid>/<container>/0.log and need the CRI \
-             line-format parser (pending-cri: log-parser)"
-        )))
+    async fn logs(&self, container_id: &str, opts: &LogOptions) -> Result<String, KubeletError> {
+        Ok(self.read_log(container_id, opts).await?.text)
+    }
+
+    async fn read_log(
+        &self,
+        container_id: &str,
+        opts: &LogOptions,
+    ) -> Result<crate::backend::LogRead, KubeletError> {
+        let st = self
+            .runtime()
+            .await?
+            .container_status(v1::ContainerStatusRequest {
+                container_id: container_id.to_string(),
+                verbose: false,
+            })
+            .await
+            .map_err(|e| KubeletError::Backend(format!("ContainerStatus: {e}")))?
+            .into_inner()
+            .status
+            .ok_or_else(|| KubeletError::Backend(format!("no such container {container_id}")))?;
+        let ended = RunState::from_cri(st.state, st.exit_code).is_terminal();
+        read_log_file(std::path::Path::new(&st.log_path), opts, ended)
     }
 }
 
@@ -1022,6 +1119,141 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(sandbox_ip(&empty), None);
+    }
+
+    const FIXTURE_WORD: &str = "SYNTHETIC-FIXTURE";
+
+    fn audit_spec() -> ContainerSpec {
+        let pod = serde_json::json!({"spec": {
+            "hostNetwork": true,
+            "hostname": "web-0",
+            "dnsPolicy": "None",
+            "dnsConfig": {"nameservers": ["1.1.1.1"]},
+            "securityContext": {"sysctls": [{"name": "kernel.shm_rmid_forced", "value": "1"}]},
+            "containers": [{"name": "c", "ports": [{"containerPort": 80, "hostPort": 8080}]}]
+        }});
+        ContainerSpec {
+            working_dir: Some("/srv".into()),
+            stdio: crate::backend::ContainerStdio {
+                stdin: true,
+                stdin_once: false,
+                tty: true,
+            },
+            termination_grace: crate::backend::TerminationGrace::from_seconds(5),
+            sandbox: crate::pod_sandbox::PodSandboxSpec::of_pod(&pod),
+            confinement: crate::backend::Confinement {
+                host_network: true,
+                ..crate::backend::Confinement::default()
+            },
+            pull_auth: Some(crate::pod_sandbox::RegistryAuth {
+                server: "ghcr.io".into(),
+                username: "u".into(),
+                password: FIXTURE_WORD.into(),
+                auth: String::new(),
+            }),
+            ..declaring_spec()
+        }
+    }
+
+    fn audited_sandbox() -> v1::PodSandboxConfig {
+        sandbox_config(
+            &PodKey::of(&ident()),
+            &audit_spec(),
+            "nameserver 10.0.0.2\n",
+        )
+    }
+
+    #[test]
+    fn the_working_dir_gap_is_declared_iff_the_working_dir_is_dropped() {
+        let sent = unconnected()
+            .container_config(&audit_spec(), "sha256:i".into())
+            .expect("lowers");
+        assert_eq!(
+            sent.working_dir.is_empty(),
+            UNSUPPORTED.contains(&CriGap::WorkingDir)
+        );
+    }
+
+    #[test]
+    fn the_stdio_gap_is_declared_iff_tty_and_stdin_are_dropped() {
+        let sent = unconnected()
+            .container_config(&audit_spec(), "sha256:i".into())
+            .expect("lowers");
+        assert_eq!(
+            !(sent.tty && sent.stdin),
+            UNSUPPORTED.contains(&CriGap::Stdio)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_termination_grace_gap_is_declared_iff_stop_ignores_the_pods_window() {
+        let b = unconnected();
+        b.track("c1", PodKey::of(&ident()), &audit_spec()).await;
+        assert_eq!(
+            b.stop_timeout("c1").await != 5,
+            UNSUPPORTED.contains(&CriGap::TerminationGrace)
+        );
+    }
+
+    #[test]
+    fn the_logs_gap_is_declared_iff_the_runtimes_log_file_is_not_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("0.log");
+        std::fs::write(
+            &path,
+            "2026-12-16T00:00:00.000000000Z stdout F hello\n2026-12-16T00:00:01.000000000Z stderr F world\n",
+        )
+        .expect("write");
+        let read = read_log_file(&path, &LogOptions::default(), true);
+        assert_eq!(
+            read.as_ref().map(|r| r.text.as_str()).ok() != Some("hello\nworld\n"),
+            UNSUPPORTED.contains(&CriGap::Logs),
+            "{read:?}"
+        );
+    }
+
+    #[test]
+    fn the_host_namespaces_gap_is_declared_iff_host_network_is_dropped() {
+        let node = audited_sandbox()
+            .linux
+            .and_then(|l| l.security_context)
+            .and_then(|s| s.namespace_options)
+            .is_some_and(|n| n.network == v1::NamespaceMode::Node as i32);
+        assert_eq!(!node, UNSUPPORTED.contains(&CriGap::HostNamespaces));
+    }
+
+    #[test]
+    fn the_host_ports_gap_is_declared_iff_host_ports_are_dropped() {
+        assert_eq!(
+            audited_sandbox().port_mappings.is_empty(),
+            UNSUPPORTED.contains(&CriGap::HostPorts)
+        );
+    }
+
+    #[test]
+    fn the_dns_gap_is_declared_iff_the_pods_dns_config_is_dropped() {
+        let sent = audited_sandbox();
+        let carried =
+            sent.dns_config.is_some_and(|d| d.servers == ["1.1.1.1"]) && sent.hostname == "web-0";
+        assert_eq!(!carried, UNSUPPORTED.contains(&CriGap::Dns));
+    }
+
+    #[test]
+    fn the_sysctls_gap_is_declared_iff_sysctls_are_dropped() {
+        let sent = audited_sandbox()
+            .linux
+            .map(|l| l.sysctls)
+            .unwrap_or_default();
+        assert_eq!(
+            sent.get("kernel.shm_rmid_forced").map(String::as_str) != Some("1"),
+            UNSUPPORTED.contains(&CriGap::Sysctls)
+        );
+    }
+
+    #[test]
+    fn the_pull_auth_gap_is_declared_iff_the_credential_is_dropped() {
+        let req = pull_request(&audit_spec(), v1::ImageSpec::default());
+        assert_eq!(req.auth.is_none(), UNSUPPORTED.contains(&CriGap::PullAuth));
     }
 
     #[test]

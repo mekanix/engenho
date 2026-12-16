@@ -768,6 +768,17 @@ pub struct ContainerSpec {
     /// default runtime exactly as before.
     #[serde(default)]
     pub runtime_class: Option<RuntimeClassRequest>,
+    /// The container's `workingDir`; `None` runs in the image's own.
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    /// What the Pod declares for its sandbox: hostname, DNS, host ports,
+    /// sysctls. The same value on every container of one Pod.
+    #[serde(default)]
+    pub sandbox: crate::pod_sandbox::PodSandboxSpec,
+    /// The registry credential this container's image is pulled with, from
+    /// the Pod's `imagePullSecrets`.
+    #[serde(skip)]
+    pub pull_auth: Option<crate::pod_sandbox::RegistryAuth>,
 }
 
 /// A pod's `spec.runtimeClassName`, with the facts a class runtime reads that

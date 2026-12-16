@@ -1841,6 +1841,11 @@ impl Kubelet {
                     .unwrap_or_default()
             };
             let entrypoint = Some(str_array("command")).filter(|c| !c.is_empty());
+            let pull_secrets: Vec<&Value> = crate::pod_sandbox::pull_secret_names(pod)
+                .into_iter()
+                .filter_map(|n| sources.get(&("Secret".to_string(), n)))
+                .collect();
+            let pull_auth = crate::pod_sandbox::pull_auth_for(&image, &pull_secrets);
             let command = str_array("args");
             // Backend (podman --name) handle. App containers: <ns>_<pod>_<cname>.
             // Init containers: <ns>_<pod>_init-<cname> (the disambiguating
@@ -1937,6 +1942,13 @@ impl Kubelet {
                         init: optional,
                     },
                     runtime_class: crate::backend::RuntimeClassRequest::of_pod(pod, c),
+                    working_dir: c
+                        .get("workingDir")
+                        .and_then(Value::as_str)
+                        .filter(|d| !d.is_empty())
+                        .map(str::to_string),
+                    sandbox: crate::pod_sandbox::PodSandboxSpec::of_pod(pod),
+                    pull_auth,
                 },
             ));
         }
@@ -3384,6 +3396,9 @@ impl Kubelet {
                     }
                 }
             }
+        }
+        for name in crate::pod_sandbox::pull_secret_names(pod) {
+            refs.insert(("Secret".to_string(), name), ());
         }
         let mut out: BTreeMap<(String, String), Value> = BTreeMap::new();
         for (kind, name) in refs.into_keys() {
