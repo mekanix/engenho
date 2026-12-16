@@ -462,6 +462,13 @@
             pkgs = pkgsFor system;
             module = self.nixosModules.engenho;
             package = self.packages.${system}.default;
+            runtime = "containerd";
+          };
+          cri-vm-crio = import ./nix/tests/cri-vm.nix {
+            pkgs = pkgsFor system;
+            module = self.nixosModules.engenho;
+            package = self.packages.${system}.default;
+            runtime = "crio";
           };
           native-outlive-vm = import ./nix/tests/native-outlive-vm.nix {
             pkgs = pkgsFor system;

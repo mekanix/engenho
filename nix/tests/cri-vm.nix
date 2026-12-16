@@ -1,4 +1,4 @@
-{ pkgs, module, package }:
+{ pkgs, module, package, runtime }:
 let
   inherit (pkgs) lib;
 
@@ -134,6 +134,7 @@ let
   crio = {
     virtualisation.cri-o = {
       enable = true;
+      settings.crio.runtime.log_level = lib.mkForce "debug";
       pauseImage = pauseRef;
       pauseCommand = "/bin/pause";
     };
@@ -152,12 +153,9 @@ let
   };
 in
 pkgs.testers.runNixOSTest {
-  name = "engenho-cri";
+  name = "engenho-cri-${runtime}";
 
-  nodes = {
-    containerd = node "containerd" containerd;
-    crio = node "crio" crio;
-  };
+  nodes.${runtime} = node runtime { inherit containerd crio; }.${runtime};
 
   testScript = ''
     import json
@@ -210,7 +208,6 @@ pkgs.testers.runNixOSTest {
         assert spec["process"]["capabilities"].get("effective", []) == [], spec["process"]["capabilities"]
 
     start_all()
-    conform(containerd, "/run/containerd/containerd.sock")
-    conform(crio, "/run/crio/crio.sock")
+    conform(${runtime}, "${{ containerd = "/run/containerd/containerd.sock"; crio = "/run/crio/crio.sock"; }.${runtime}}")
   '';
 }
