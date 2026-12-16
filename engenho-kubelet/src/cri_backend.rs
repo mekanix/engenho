@@ -129,7 +129,7 @@ impl std::fmt::Display for CriGap {
 /// These are the drops that change what a Pod declared, audited field by
 /// field against `ContainerConfig` and `PodSandboxConfig`. `network_aliases`
 /// and `host_add` are podman-network concepts CRI has no field for.
-pub const UNSUPPORTED: &[CriGap] = &[CriGap::Dns, CriGap::Sysctls, CriGap::PullAuth];
+pub const UNSUPPORTED: &[CriGap] = &[CriGap::Sysctls, CriGap::PullAuth];
 
 /// A NON-EMPTY set of [`CriGap`]s — what a construction refusal carries.
 ///
@@ -752,12 +752,34 @@ fn namespace_options(c: &crate::backend::Confinement) -> v1::NamespaceOption {
     }
 }
 
+/// The resolver a pod is given, as upstream's kubelet builds it.
+///
+/// `None` lets the runtime copy the node's resolv.conf, which is what a pod
+/// that states nothing gets: `Default`, and `ClusterFirst` on a node with no
+/// cluster DNS server (upstream's fallback). A pod's `dnsConfig` is appended
+/// to the node's; under `dnsPolicy: None` it is the whole resolver.
+fn dns_config(spec: &ContainerSpec, host_resolv: &str) -> Option<v1::DnsConfig> {
+    let pod = &spec.sandbox.dns;
+    let mut out = match spec.sandbox.dns_policy.as_str() {
+        "None" => crate::pod_sandbox::PodDnsConfig::default(),
+        _ if pod.is_empty() => return None,
+        _ => crate::pod_sandbox::PodDnsConfig::from_resolv_conf(host_resolv),
+    };
+    out.nameservers.extend(pod.nameservers.iter().cloned());
+    out.searches.extend(pod.searches.iter().cloned());
+    out.options.extend(pod.options.iter().cloned());
+    Some(v1::DnsConfig {
+        servers: out.nameservers,
+        searches: out.searches,
+        options: out.options,
+    })
+}
+
 /// The `PodSandboxConfig` `RunPodSandbox` is sent for the pod `key`, read
 /// from its first container's `spec`. Pure, so what this backend asks the
 /// runtime for is readable in a test; `host_resolv` is the node's
 /// resolv.conf text.
 fn sandbox_config(key: &PodKey, spec: &ContainerSpec, host_resolv: &str) -> v1::PodSandboxConfig {
-    let _ = (spec, host_resolv);
     v1::PodSandboxConfig {
         metadata: Some(v1::PodSandboxMetadata {
             name: key.name.clone(),
@@ -765,7 +787,12 @@ fn sandbox_config(key: &PodKey, spec: &ContainerSpec, host_resolv: &str) -> v1::
             namespace: key.namespace.clone(),
             attempt: 0,
         }),
-        hostname: key.name.clone(),
+        hostname: spec
+            .sandbox
+            .hostname
+            .clone()
+            .unwrap_or_else(|| key.name.clone()),
+        dns_config: dns_config(spec, host_resolv),
         log_directory: key.log_directory(),
         port_mappings: spec
             .sandbox
