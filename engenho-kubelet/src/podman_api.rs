@@ -2018,6 +2018,9 @@ mod tests {
             termination_grace: crate::backend::TerminationGrace::default(),
             stdio: crate::backend::ContainerStdio::default(),
             runtime_class: None,
+            working_dir: None,
+            sandbox: crate::pod_sandbox::PodSandboxSpec::default(),
+            pull_auth: None,
         };
         let req = create_request(&spec, Some("engenho-net"));
 

@@ -3684,6 +3684,9 @@ mod tests {
             // check `is_present()` rather than assume it.
             pod: PodIdentity::default(),
             init_kind: crate::lifecycle::InitKind::Regular,
+            working_dir: None,
+            sandbox: crate::pod_sandbox::PodSandboxSpec::default(),
+            pull_auth: None,
         }
     }
 
