@@ -261,7 +261,7 @@ pkgs.testers.runNixOSTest {
         assert status == 3, f"a streamed exec's exit {status}, the command exited 3"
 
         running(machine, "chatter")
-        machine.succeed("timeout 30 " + K + "attach chatter | grep -m1 -qx tick")
+        machine.succeed("timeout 30 env " + K + "attach chatter | grep -m1 -qx tick")
 
         machine.wait_until_succeeds(K + "top pod conf --no-headers", timeout=180)
         top = kubectl(machine, "top pod conf --no-headers").split()
