@@ -265,8 +265,9 @@ pkgs.testers.runNixOSTest {
         assert "tick" in attached.splitlines(), f"attach carried no output: {attached!r}"
 
         machine.wait_until_succeeds(K + "top pod conf --no-headers", timeout=180)
-        top = kubectl(machine, "top pod conf --no-headers").split()
-        assert len(top) >= 3 and top[2].endswith("Mi") and top[2] != "0Mi", f"kubectl top: {top}"
+        metrics = json.loads(kubectl(machine, "get --raw /apis/metrics.k8s.io/v1beta1/namespaces/default/pods/conf"))
+        memory = metrics["containers"][0]["usage"]["memory"]
+        assert memory.rstrip("KMGi").isdigit() and int(memory.rstrip("KMGi")) > 0, f"the pod's working set reads {memory!r}"
 
         ps = json.loads(machine.succeed(f"{crictl} ps -o json"))["containers"]
         conf = [c for c in ps if c["metadata"]["name"] == "conf"]
