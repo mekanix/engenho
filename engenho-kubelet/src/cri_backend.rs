@@ -224,6 +224,24 @@ struct Sandbox {
     config: v1::PodSandboxConfig,
 }
 
+/// Create the directory a container's log file lands in, as upstream's
+/// kubelet does before `CreateContainer`: `<log_directory>/<container>/`.
+///
+/// containerd creates it itself; CRI-O hands the path to conmon, which opens
+/// the file without creating its parent and fails the container.
+fn ensure_log_dir(
+    sandbox: &v1::PodSandboxConfig,
+    container: &v1::ContainerConfig,
+) -> std::io::Result<std::path::PathBuf> {
+    let file = std::path::Path::new(&sandbox.log_directory).join(&container.log_path);
+    let dir = file.parent().map_or_else(
+        || std::path::PathBuf::from(&sandbox.log_directory),
+        std::path::Path::to_path_buf,
+    );
+    std::fs::create_dir_all(&dir)?;
+    Ok(file)
+}
+
 /// The `CreateContainerRequest` for a container in `sandbox`.
 fn create_request(sandbox: &Sandbox, config: v1::ContainerConfig) -> v1::CreateContainerRequest {
     v1::CreateContainerRequest {
@@ -1003,6 +1021,12 @@ impl ContainerRuntime for CriBackend {
         let (image_ref, image) = self.ensure_image(spec, &sandbox).await?;
         verify_non_root(&spec.confinement, image.as_ref())?;
         let cfg = self.container_config(spec, image_ref)?;
+        ensure_log_dir(&sandbox.config, &cfg).map_err(|e| {
+            KubeletError::Backend(format!(
+                "cannot create the log directory under {}: {e}",
+                sandbox.config.log_directory
+            ))
+        })?;
 
         let mut rt = self.runtime().await?;
         let created = rt
@@ -1568,6 +1592,28 @@ mod tests {
     fn the_pull_auth_gap_is_declared_iff_the_credential_is_dropped() {
         let req = pull_request(&audit_spec(), v1::ImageSpec::default(), None);
         assert_eq!(req.auth.is_none(), UNSUPPORTED.contains(&CriGap::PullAuth));
+    }
+
+    #[test]
+    fn the_container_log_file_can_be_opened_once_its_directory_is_ensured() {
+        let root = std::env::temp_dir().join(format!("engenho-cri-logdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sandbox = v1::PodSandboxConfig {
+            log_directory: root.join("default_conf_uid").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let container = v1::ContainerConfig {
+            log_path: "conf/0.log".into(),
+            ..Default::default()
+        };
+        let file = ensure_log_dir(&sandbox, &container).expect("the log directory is created");
+        assert_eq!(file, root.join("default_conf_uid").join("conf/0.log"));
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&file)
+            .expect("conmon opens the file without creating its parent");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
