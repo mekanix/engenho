@@ -567,10 +567,10 @@ where
 }
 
 pub mod client {
-    //! The client half, as client-go's `PortForwarder` drives it: an error
+    //! The client half, as client-go drives it: for a port-forward, an error
     //! stream it closes at once and only reads, then a data stream, both
-    //! carrying the request's `requestID`. Used by every test that proves the
-    //! server against a real socket, and by nothing that ships a session.
+    //! carrying the request's `requestID`; for exec and attach against a CRI
+    //! runtime's streaming server, [`crate::cri_stream::connect`].
 
     use std::collections::VecDeque;
 
@@ -746,12 +746,24 @@ pub mod client {
             port: &str,
             request: &str,
         ) -> Result<StreamId, SpdyError> {
+            self.open_with(
+                Headers::new()
+                    .with("streamType", kind)
+                    .with("port", port)
+                    .with("requestID", request),
+            )
+            .await
+        }
+
+        /// Open a stream carrying `headers` and wait for the server's reply,
+        /// keeping every other frame for [`Self::recv`].
+        ///
+        /// # Errors
+        ///
+        /// As [`Self::open`].
+        pub async fn open_with(&mut self, headers: Headers) -> Result<StreamId, SpdyError> {
             let stream = self.next;
             self.next += 2;
-            let headers = Headers::new()
-                .with("streamType", kind)
-                .with("port", port)
-                .with("requestID", request);
             self.send(&Frame::SynStream {
                 stream,
                 associated: 0,
