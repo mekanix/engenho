@@ -130,7 +130,6 @@ impl std::fmt::Display for CriGap {
 /// field against `ContainerConfig` and `PodSandboxConfig`. `network_aliases`
 /// and `host_add` are podman-network concepts CRI has no field for.
 pub const UNSUPPORTED: &[CriGap] = &[
-    CriGap::Confinement,
     CriGap::WorkingDir,
     CriGap::Stdio,
     CriGap::TerminationGrace,
@@ -454,7 +453,10 @@ impl CriBackend {
     /// `PullImage` is an unconditional registry contact on a separate service.
     /// So "just call `PullImage` and let it decide" silently turns every
     /// `IfNotPresent` container into `Always`: no error, no manifest diff.
-    async fn ensure_image(&self, spec: &ContainerSpec) -> Result<String, KubeletError> {
+    async fn ensure_image(
+        &self,
+        spec: &ContainerSpec,
+    ) -> Result<(String, Option<v1::Image>), KubeletError> {
         use crate::backend::PullPolicy;
         let policy = spec.pull_policy.unwrap_or(PullPolicy::IfNotPresent);
         let image_spec = v1::ImageSpec {
@@ -481,7 +483,7 @@ impl CriBackend {
                 spec.image
             ))),
             (PullPolicy::Never | PullPolicy::IfNotPresent | PullPolicy::Missing, Some(img)) => {
-                Ok(img.id)
+                Ok((img.id.clone(), Some(img)))
             }
             (PullPolicy::Always, _) | (PullPolicy::IfNotPresent | PullPolicy::Missing, None) => {
                 let resp = ic
@@ -492,7 +494,19 @@ impl CriBackend {
                 // ★ Create with the RETURNED ref, never the user's tag. That is
                 // what closes the mutable-tag race where `:latest` resolves to
                 // one digest at pull and another at create.
-                Ok(resp.image_ref)
+                let pulled = ic
+                    .image_status(v1::ImageStatusRequest {
+                        image: Some(v1::ImageSpec {
+                            image: resp.image_ref.clone(),
+                            ..Default::default()
+                        }),
+                        verbose: false,
+                    })
+                    .await
+                    .map_err(|e| KubeletError::Backend(format!("ImageStatus: {e}")))?
+                    .into_inner()
+                    .image;
+                Ok((resp.image_ref, pulled))
             }
         }
     }
@@ -550,8 +564,7 @@ impl CriBackend {
             log_path,
             linux: Some(v1::LinuxContainerConfig {
                 resources: linux_resources(&spec.resources),
-                // `spec.confinement` is not lowered: CriGap::Confinement.
-                security_context: None,
+                security_context: Some(lower_confinement(&spec.confinement)?),
             }),
             mounts: lower_mounts(&spec.mounts)?,
             ..Default::default()
@@ -589,6 +602,127 @@ pub fn lower_mounts(
             ))),
         })
         .collect()
+}
+
+/// The `/proc` and `/sys` paths upstream's kubelet masks in every
+/// unprivileged container. A CRI runtime masks what it is sent and nothing
+/// else, so an empty list is a container that can read `/proc/kcore`.
+pub const DEFAULT_MASKED_PATHS: &[&str] = &[
+    "/proc/asound",
+    "/proc/acpi",
+    "/proc/kcore",
+    "/proc/keys",
+    "/proc/latency_stats",
+    "/proc/timer_list",
+    "/proc/timer_stats",
+    "/proc/sched_debug",
+    "/proc/scsi",
+    "/sys/firmware",
+    "/sys/devices/virtual/powercap",
+];
+
+/// The paths upstream's kubelet mounts read-only in every unprivileged
+/// container, by the same rule as [`DEFAULT_MASKED_PATHS`].
+pub const DEFAULT_READONLY_PATHS: &[&str] = &[
+    "/proc/bus",
+    "/proc/fs",
+    "/proc/irq",
+    "/proc/sys",
+    "/proc/sysrq-trigger",
+];
+
+/// Lower a container's [`crate::backend::Confinement`] onto CRI's
+/// `LinuxContainerSecurityContext`.
+///
+/// A seccomp profile the pod leaves unset is sent as `Unconfined`, which is
+/// what upstream's kubelet sends with `seccompDefault` off; the proto's zero
+/// value is `RuntimeDefault`, so leaving the field to its default would
+/// change the profile a pod runs under.
+///
+/// # Errors
+/// A `Localhost` seccomp profile: the node does not carry its
+/// `localhostProfile` path, so the pod is refused rather than run under
+/// another profile. Any other unknown profile type likewise.
+pub fn lower_confinement(
+    c: &crate::backend::Confinement,
+) -> Result<v1::LinuxContainerSecurityContext, KubeletError> {
+    use v1::security_profile::ProfileType;
+    let seccomp = match c.seccomp_profile.as_deref() {
+        None | Some("Unconfined") => ProfileType::Unconfined,
+        Some("RuntimeDefault") => ProfileType::RuntimeDefault,
+        Some(other) => {
+            return Err(KubeletError::Backend(format!(
+                "seccompProfile type {other:?} is not applied by the CRI backend: a \
+                 Localhost profile's path is not carried to the runtime"
+            )));
+        }
+    };
+    let paths = |list: &[&str]| -> Vec<String> {
+        if c.privileged {
+            Vec::new()
+        } else {
+            list.iter().map(|p| (*p).to_string()).collect()
+        }
+    };
+    Ok(v1::LinuxContainerSecurityContext {
+        capabilities: Some(v1::Capability {
+            add_capabilities: c.cap_add.clone(),
+            drop_capabilities: c.cap_drop.clone(),
+            add_ambient_capabilities: Vec::new(),
+        }),
+        privileged: c.privileged,
+        run_as_user: c.run_as_user.map(|value| v1::Int64Value { value }),
+        run_as_group: c.run_as_group.map(|value| v1::Int64Value { value }),
+        readonly_rootfs: c.read_only_root_fs,
+        no_new_privs: c.no_new_privileges,
+        masked_paths: paths(DEFAULT_MASKED_PATHS),
+        readonly_paths: paths(DEFAULT_READONLY_PATHS),
+        seccomp: Some(v1::SecurityProfile {
+            profile_type: seccomp as i32,
+            localhost_ref: String::new(),
+        }),
+        ..Default::default()
+    })
+}
+
+/// Hold `runAsNonRoot` against the user the container will run as.
+///
+/// A CRI runtime runs whatever user it is given and never reads
+/// `runAsNonRoot`, so the kubelet checks it, as upstream's does: the
+/// container's `runAsUser`, else the image's numeric user, else the image's
+/// default of root.
+///
+/// # Errors
+/// The container would run as uid 0, or as a named image user that cannot be
+/// shown to be non-root.
+pub fn verify_non_root(
+    c: &crate::backend::Confinement,
+    image: Option<&v1::Image>,
+) -> Result<(), KubeletError> {
+    if c.run_as_non_root != Some(true) {
+        return Ok(());
+    }
+    let uid = c
+        .run_as_user
+        .or_else(|| image.and_then(|i| i.uid.as_ref()).map(|u| u.value));
+    match uid {
+        Some(0) => Err(KubeletError::Backend(
+            "CreateContainerConfigError: container has runAsNonRoot and image will run as root"
+                .into(),
+        )),
+        Some(_) => Ok(()),
+        None => match image.map(|i| i.username.as_str()).filter(|u| !u.is_empty()) {
+            Some(name) => Err(KubeletError::Backend(format!(
+                "CreateContainerConfigError: container has runAsNonRoot and image has \
+                 non-numeric user ({name}), cannot verify user is non-root"
+            ))),
+            None => Err(KubeletError::Backend(
+                "CreateContainerConfigError: container has runAsNonRoot and image will run as \
+                 root"
+                    .into(),
+            )),
+        },
+    }
 }
 
 /// The `PodSandboxConfig` `RunPodSandbox` is sent for the pod `key`, read
@@ -758,7 +892,8 @@ impl ContainerRuntime for CriBackend {
 
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerStatus, KubeletError> {
         let (key, sandbox_id) = self.sandbox_for(spec).await?;
-        let image_ref = self.ensure_image(spec).await?;
+        let (image_ref, image) = self.ensure_image(spec).await?;
+        verify_non_root(&spec.confinement, image.as_ref())?;
         let cfg = self.container_config(spec, image_ref)?;
 
         let mut rt = self.runtime().await?;
@@ -1066,6 +1201,86 @@ mod tests {
             .container_config(&spec, "sha256:i".into())
             .expect_err("a named volume has no host path to bind");
         assert!(err.to_string().contains("pgdata"), "{err}");
+    }
+
+    #[test]
+    fn the_security_context_reaches_create_container_field_for_field() {
+        use crate::backend::Confinement;
+        let c = Confinement {
+            read_only_root_fs: true,
+            no_new_privileges: true,
+            cap_drop: vec!["ALL".into()],
+            cap_add: vec!["NET_BIND_SERVICE".into()],
+            run_as_user: Some(1000),
+            run_as_group: Some(2000),
+            seccomp_profile: Some("RuntimeDefault".into()),
+            ..Confinement::default()
+        };
+        let sc = lower_confinement(&c).expect("lowers");
+        let caps = sc.capabilities.as_ref().expect("capabilities");
+        assert_eq!(caps.drop_capabilities, ["ALL"]);
+        assert_eq!(caps.add_capabilities, ["NET_BIND_SERVICE"]);
+        assert_eq!(sc.run_as_user, Some(v1::Int64Value { value: 1000 }));
+        assert_eq!(sc.run_as_group, Some(v1::Int64Value { value: 2000 }));
+        assert!(sc.readonly_rootfs && sc.no_new_privs && !sc.privileged);
+        assert_eq!(
+            sc.seccomp.as_ref().map(|p| p.profile_type),
+            Some(v1::security_profile::ProfileType::RuntimeDefault as i32)
+        );
+        assert_eq!(sc.masked_paths.len(), DEFAULT_MASKED_PATHS.len());
+        assert_eq!(sc.readonly_paths.len(), DEFAULT_READONLY_PATHS.len());
+    }
+
+    #[test]
+    fn an_unset_seccomp_profile_is_sent_as_unconfined_not_the_proto_zero() {
+        let sc = lower_confinement(&crate::backend::Confinement::default()).expect("lowers");
+        assert_eq!(
+            sc.seccomp.map(|p| p.profile_type),
+            Some(v1::security_profile::ProfileType::Unconfined as i32)
+        );
+        assert_eq!(sc.run_as_user, None);
+    }
+
+    #[test]
+    fn a_privileged_container_gets_no_masked_paths() {
+        let sc = lower_confinement(&crate::backend::Confinement {
+            privileged: true,
+            ..crate::backend::Confinement::default()
+        })
+        .expect("lowers");
+        assert!(sc.privileged && sc.masked_paths.is_empty() && sc.readonly_paths.is_empty());
+    }
+
+    #[test]
+    fn a_localhost_seccomp_profile_refuses_the_container() {
+        let err = lower_confinement(&crate::backend::Confinement {
+            seccomp_profile: Some("Localhost".into()),
+            ..crate::backend::Confinement::default()
+        })
+        .expect_err("its path is not carried");
+        assert!(err.to_string().contains("Localhost"), "{err}");
+    }
+
+    #[test]
+    fn run_as_non_root_is_held_against_the_user_the_container_runs_as() {
+        use crate::backend::Confinement;
+        let non_root = |run_as_user| Confinement {
+            run_as_non_root: Some(true),
+            run_as_user,
+            ..Confinement::default()
+        };
+        let image = |uid: Option<i64>, username: &str| v1::Image {
+            uid: uid.map(|value| v1::Int64Value { value }),
+            username: username.into(),
+            ..Default::default()
+        };
+        assert!(verify_non_root(&non_root(Some(0)), None).is_err());
+        assert!(verify_non_root(&non_root(Some(1000)), Some(&image(Some(0), ""))).is_ok());
+        assert!(verify_non_root(&non_root(None), Some(&image(Some(65532), ""))).is_ok());
+        assert!(verify_non_root(&non_root(None), Some(&image(Some(0), ""))).is_err());
+        assert!(verify_non_root(&non_root(None), Some(&image(None, "app"))).is_err());
+        assert!(verify_non_root(&non_root(None), Some(&image(None, ""))).is_err());
+        assert!(verify_non_root(&Confinement::default(), Some(&image(Some(0), ""))).is_ok());
     }
 
     #[test]
