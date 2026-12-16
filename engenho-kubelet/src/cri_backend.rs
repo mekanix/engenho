@@ -130,7 +130,6 @@ impl std::fmt::Display for CriGap {
 /// field against `ContainerConfig` and `PodSandboxConfig`. `network_aliases`
 /// and `host_add` are podman-network concepts CRI has no field for.
 pub const UNSUPPORTED: &[CriGap] = &[
-    CriGap::HostNamespaces,
     CriGap::HostPorts,
     CriGap::Dns,
     CriGap::Sysctls,
@@ -688,6 +687,7 @@ pub fn lower_confinement(
             add_ambient_capabilities: Vec::new(),
         }),
         privileged: c.privileged,
+        namespace_options: Some(namespace_options(c)),
         run_as_user: c.run_as_user.map(|value| v1::Int64Value { value }),
         run_as_group: c.run_as_group.map(|value| v1::Int64Value { value }),
         readonly_rootfs: c.read_only_root_fs,
@@ -742,6 +742,21 @@ pub fn verify_non_root(
     }
 }
 
+/// The namespaces a pod shares with the node, and the rest as upstream's
+/// kubelet asks for them: its own network and IPC, and a PID namespace per
+/// container (`shareProcessNamespace` is not applied).
+fn namespace_options(c: &crate::backend::Confinement) -> v1::NamespaceOption {
+    let mode = |host: bool, own: v1::NamespaceMode| {
+        (if host { v1::NamespaceMode::Node } else { own }) as i32
+    };
+    v1::NamespaceOption {
+        network: mode(c.host_network, v1::NamespaceMode::Pod),
+        pid: mode(c.host_pid, v1::NamespaceMode::Container),
+        ipc: mode(c.host_ipc, v1::NamespaceMode::Pod),
+        ..Default::default()
+    }
+}
+
 /// The `PodSandboxConfig` `RunPodSandbox` is sent for the pod `key`, read
 /// from its first container's `spec`. Pure, so what this backend asks the
 /// runtime for is readable in a test; `host_resolv` is the node's
@@ -758,6 +773,10 @@ fn sandbox_config(key: &PodKey, spec: &ContainerSpec, host_resolv: &str) -> v1::
         hostname: key.name.clone(),
         log_directory: key.log_directory(),
         linux: Some(v1::LinuxPodSandboxConfig {
+            security_context: Some(v1::LinuxSandboxSecurityContext {
+                namespace_options: Some(namespace_options(&spec.confinement)),
+                ..Default::default()
+            }),
             ..Default::default()
         }),
         ..Default::default()
