@@ -198,7 +198,8 @@ pkgs.testers.runNixOSTest {
             f"-o jsonpath='{{.subsets[0].addresses[0].ip}}' | grep -qx {ip}",
             timeout=300,
         )
-        assert kubectl(machine, "exec conf -- id -u").strip() == "1000"
+        streamed = machine.execute("KUBECONFIG=/var/lib/engenho/kubeconfig kubectl " + "exec conf -- id -u")
+        assert streamed[0] != 0, f"a CRI pod served a stream it declares refused: {streamed[1]!r}"
 
         ps = json.loads(machine.succeed(f"{crictl} ps -o json"))["containers"]
         conf = [c for c in ps if c["metadata"]["name"] == "conf"]
