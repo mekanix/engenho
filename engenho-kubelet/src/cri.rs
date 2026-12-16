@@ -91,6 +91,23 @@ impl Endpoint {
     }
 }
 
+/// The endpoint a kubelet with no stated endpoint would drive: `explicit` if
+/// given, else the first of [`DEFAULT_ENDPOINTS`] whose socket exists.
+///
+/// Pure of any dial, so a node's preflight and the backend it then builds read
+/// the same answer.
+#[must_use]
+pub fn find_endpoint(explicit: Option<&str>) -> Option<Endpoint> {
+    let candidates: Vec<&str> = match explicit {
+        Some(e) => vec![e],
+        None => DEFAULT_ENDPOINTS.to_vec(),
+    };
+    candidates
+        .into_iter()
+        .filter_map(Endpoint::parse)
+        .find(|ep| std::path::Path::new(ep.path()).exists())
+}
+
 /// How a process that has stopped ended.
 ///
 /// ★ A SIGNAL IS NOT AN EXIT CODE, AND NEITHER IS "NO CODE". A process killed

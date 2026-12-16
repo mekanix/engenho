@@ -1,20 +1,14 @@
-//! I38 / node T5.9: a node configured `kubelet_backend: cri` fails
-//! `Runtime::start` with the kubelet's typed refusal, before anything boots.
+//! I38 / node T5.9: a node configured `kubelet_backend: cri` with no CRI
+//! runtime socket fails `Runtime::start` naming CRI, before anything boots.
 //!
-//! | configured | podman on the host | what `Runtime::start` returns |
-//! |---|---|---|
-//! | `cri` | unusable | `RuntimeError::BackendRefused`, the kubelet's own refusal |
-//! | `cri` | usable | the same: the refusal consults nothing on the host |
+//! | configured | CRI socket | podman on the host | what `Runtime::start` returns |
+//! |---|---|---|---|
+//! | `cri` | absent | unusable | `ContainerRuntimeUnavailable { backend: "cri" }` |
 //!
-//! Before I38 the preflight probed podman for `cri`, so the first row
-//! returned `ContainerRuntimeUnavailable { backend: "podman" }`: an error
-//! naming a runtime the node was configured not to use. Only the second row
-//! reached the refusal. The test pins the first row, with a podman binary
-//! that cannot work, so it fails on every machine the old order runs on.
-//!
-//! The data directory is a path that does not exist yet. It still does not
-//! exist afterwards: the refusal lands before the store, the PKI or any
-//! listener is created.
+//! Before I38 the preflight probed podman for `cri`, and the error named a
+//! runtime the node was configured not to use. The data directory is a path
+//! that does not exist yet, and it still does not exist afterwards: the
+//! preflight lands before the store, the PKI or any listener is created.
 
 mod support;
 
@@ -23,7 +17,10 @@ use engenho_runtime::{Runtime, RuntimeError};
 use shikumi::TieredConfig;
 
 #[tokio::test]
-async fn a_cri_node_fails_start_with_the_typed_refusal_not_a_podman_error() {
+async fn a_cri_node_with_no_cri_socket_fails_start_naming_cri_not_podman() {
+    if engenho_kubelet::cri::find_endpoint(None).is_some() {
+        return;
+    }
     let scratch = tempfile::tempdir().expect("a scratch directory");
     let data_dir = scratch.path().join("never-created");
 
@@ -36,25 +33,18 @@ async fn a_cri_node_fails_start_with_the_typed_refusal_not_a_podman_error() {
     cfg.runtime.kubelet_backend = KubeletBackendKind::Cri;
     cfg.runtime.podman_binary = Some("/nonexistent/definitely-not-podman".into());
 
-    let expected = engenho_kubelet::config_bridge::construction_refusal(
-        engenho_kubelet::config_bridge::KubeletBackendKind::Cri,
-    )
-    .expect(
-        "CRI is refused while cri_backend::UNSUPPORTED is non-empty. Once it is \
-         admitted this premise is gone: give preflight_backend's Cri arm the probe \
-         its pending-cri note names, then rewrite this test",
-    );
-
     match Runtime::start(cfg).await {
-        Err(RuntimeError::BackendRefused(refused)) => assert_eq!(
-            refused, expected,
-            "the node must carry the kubelet's refusal verbatim"
-        ),
-        Err(other) => panic!("a cri node must fail with the typed refusal, got: {other}"),
-        Ok(_) => panic!("a cri node booted, but the kubelet refuses to construct CRI"),
+        Err(RuntimeError::ContainerRuntimeUnavailable { backend, .. }) => {
+            assert_eq!(
+                backend, "cri",
+                "the node names the runtime it was configured to use"
+            );
+        }
+        Err(other) => panic!("a cri node with no socket must fail naming cri, got: {other}"),
+        Ok(_) => panic!("a cri node booted with no CRI socket"),
     }
     assert!(
         !data_dir.exists(),
-        "the refusal must land before anything is written under data_dir"
+        "the preflight must land before anything is written under data_dir"
     );
 }

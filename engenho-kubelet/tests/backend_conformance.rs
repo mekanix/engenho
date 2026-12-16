@@ -18,7 +18,7 @@
 //! library does not see it; `cargo test` and `cargo clippy --all-targets` do.
 //!
 //! A row is either [`Row::Refused`] — construction must refuse, with the
-//! reasons the row names (CRI since T5.9) — or [`Row::Runs`], a [`Contract`]
+//! reasons the row names (CRI until T5.9 closed) — or [`Row::Runs`], a [`Contract`]
 //! the built runtime is held to, clause by clause ([`Clause`]).
 //!
 //! ## A runtime that is not here is RECORDED, never skipped
@@ -89,9 +89,14 @@ macro_rules! conformance_matrix {
 }
 
 conformance_matrix! {
-    Cri as "cri" => Row::Refused {
-        names: engenho_kubelet::cri_backend::UNSUPPORTED,
-    },
+    // containerd and CRI-O, whichever well-known socket exists first.
+    Cri as "cri" => Row::Runs(Contract {
+        runtime: "cri",
+        needs: Needs::CriSocket,
+        readoption: Readoption::Cannot,
+        pod_ip: PodIp::PodNetwork,
+        mounts: Mounts::Honoured,
+    }),
     // rio and plo.
     PodmanApi as "podman_api" => Row::Runs(Contract {
         runtime: "podman-api",
@@ -132,6 +137,10 @@ conformance_matrix! {
 #[derive(Clone, Copy, Debug)]
 enum Row {
     /// Both constructors refuse it, and the refusal names each of `names`.
+    #[allow(
+        dead_code,
+        reason = "no backend is refused while CRI has no gap; a reopened gap returns its row here"
+    )]
     Refused { names: &'static [CriGap] },
     /// It builds, and the runtime holds the contract.
     Runs(Contract),
@@ -165,6 +174,8 @@ enum Needs {
     PodmanCli,
     /// A libpod API socket.
     PodmanSocket,
+    /// A CRI runtime socket, with the conformance image already in its store.
+    CriSocket,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,6 +299,9 @@ enum Unavailable {
         /// What the constructor built instead — a fallback worth recording.
         built_instead: Result<&'static str, BackendRefused>,
     },
+    NoCriSocket {
+        tried: &'static [&'static str],
+    },
 }
 
 impl fmt::Display for Unavailable {
@@ -321,6 +335,9 @@ impl fmt::Display for Unavailable {
                     Ok(name) => write!(f, "); its constructor built `{name}` instead"),
                     Err(refused) => write!(f, "); its constructor refused: {refused}"),
                 }
+            }
+            Self::NoCriSocket { tried } => {
+                write!(f, "no CRI runtime socket (tried {})", tried.join(", "))
             }
         }
     }
@@ -589,6 +606,16 @@ async fn provision(kind: KubeletBackendKind, needs: Needs) -> Result<Fixture, Un
                     detail: e.to_string(),
                 })?;
             Ok(Fixture { image })
+        }
+        Needs::CriSocket => {
+            if engenho_kubelet::cri::find_endpoint(None).is_none() {
+                return Err(Unavailable::NoCriSocket {
+                    tried: engenho_kubelet::cri::DEFAULT_ENDPOINTS,
+                });
+            }
+            Ok(Fixture {
+                image: podman_image(),
+            })
         }
     }
 }
@@ -1231,10 +1258,11 @@ fn a_violation_fails_the_matrix_whether_or_not_its_backend_is_required() {
 
 #[test]
 fn a_refusal_or_a_conforming_row_fails_nothing() {
-    let refused = engenho_kubelet::config_bridge::construction_refusal(KubeletBackendKind::Cri)
-        .expect("cri is refused");
     let results = [
-        (KubeletBackendKind::Cri, Verdict::Refused(refused)),
+        (
+            KubeletBackendKind::Cri,
+            Verdict::Refused(BackendRefused::OutliveUnsupported),
+        ),
         (
             KubeletBackendKind::Fake,
             Verdict::Conforms(vec![(Clause::Start, Outcome::Held)]),

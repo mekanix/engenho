@@ -403,6 +403,7 @@ mod tests {
         config.runtime.runtime_classes = vec![crate::RuntimeClassBinding {
             name: "oci".into(),
             backend: crate::KubeletBackendKind::PodmanApi,
+            endpoint: None,
         }];
         let tls = &mut config.runtime.tls;
         tls.ca_cert_path = Some(PathBuf::from("/ca.crt"));

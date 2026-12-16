@@ -70,6 +70,12 @@ pub enum BackendRefused {
          which only Linux has; select `bound`"
     )]
     OutliveUnsupported,
+    /// A `cri` runtime bound to an endpoint that is not a unix socket path.
+    #[error(
+        "the CRI endpoint {0:?} is not a unix socket (`unix:///path` or an absolute \
+         path); CRI over TCP is unauthenticated and is not dialled"
+    )]
+    CriEndpoint(String),
     /// The records of outliving native workloads cannot be kept.
     #[error("the native backend cannot keep its workload records: {0}")]
     NativeSurvival(String),
@@ -157,7 +163,11 @@ pub fn make_container_runtime_on_node(
     native_lifetime: crate::native_survival::WorkloadLifetime,
 ) -> Result<Arc<dyn ContainerRuntime>, BackendRefused> {
     make_container_runtime_with_classes(
-        &NodeRuntime { kind, apiserver },
+        &NodeRuntime {
+            kind,
+            apiserver,
+            cri_endpoint: None,
+        },
         &[],
         podman_binary,
         native_cgroups,
@@ -174,6 +184,9 @@ pub fn make_container_runtime_on_node(
 pub struct NodeRuntime {
     pub kind: KubeletBackendKind,
     pub apiserver: Option<(String, u16)>,
+    /// For `cri`, the one runtime socket this runtime drives; `None` takes the
+    /// first well-known socket that exists.
+    pub cri_endpoint: Option<String>,
 }
 
 #[allow(missing_docs, clippy::missing_errors_doc)]
@@ -193,6 +206,7 @@ pub fn make_container_runtime_with_classes(
             runtime.kind,
             podman_binary,
             runtime.apiserver.clone(),
+            runtime.cri_endpoint.as_deref(),
             native_cgroups,
             native_security,
             native_mounts,
@@ -219,6 +233,7 @@ fn make_one_runtime(
     kind: KubeletBackendKind,
     podman_binary: Option<&str>,
     apiserver: Option<(String, u16)>,
+    cri_endpoint: Option<&str>,
     native_cgroups: NativeCgroups,
     native_security: engenho_config::NativeSecurity,
     native_mounts: engenho_config::NativeMounts,
@@ -298,7 +313,14 @@ fn make_one_runtime(
             // ended up on, because silently running podman when the operator
             // asked for CRI is the kind of substitution that gets discovered
             // three debugging hours later.
-            if let Some(b) = crate::cri_backend::CriBackend::discover(None) {
+            let bound = match cri_endpoint {
+                Some(endpoint) => Some(
+                    crate::cri_backend::CriBackend::at(endpoint)
+                        .ok_or_else(|| BackendRefused::CriEndpoint(endpoint.to_string()))?,
+                ),
+                None => crate::cri_backend::CriBackend::discover(None),
+            };
+            if let Some(b) = bound {
                 tracing::info!(
                     endpoint = b.endpoint_path(),
                     "kubelet driving a CRI runtime over gRPC"
@@ -427,15 +449,20 @@ mod tests {
         NodeRuntime {
             kind,
             apiserver: None,
+            cri_endpoint: None,
         }
     }
 
     fn with_oci_class(
         kind: KubeletBackendKind,
     ) -> Result<Arc<dyn ContainerRuntime>, BackendRefused> {
+        with_class(node(kind))
+    }
+
+    fn with_class(class: NodeRuntime) -> Result<Arc<dyn ContainerRuntime>, BackendRefused> {
         make_container_runtime_with_classes(
             &node(KubeletBackendKind::Fake),
-            &[("oci".to_string(), node(kind))],
+            &[("oci".to_string(), class)],
             Some("/nonexistent/podman"),
             NativeCgroups::default(),
             engenho_config::NativeSecurity::Enforce,
@@ -469,9 +496,42 @@ mod tests {
         assert!(!unknown.contains("podman"), "{unknown}");
     }
 
+    #[allow(clippy::disallowed_methods)]
+    #[tokio::test]
+    async fn a_cri_class_is_served_by_its_own_socket_and_never_by_podman() {
+        let runtime = with_class(NodeRuntime {
+            cri_endpoint: Some("unix:///nonexistent/containerd.sock".to_string()),
+            ..node(KubeletBackendKind::Cri)
+        })
+        .expect("a cri class constructs");
+        let mut spec = in_class(Some("oci"));
+        spec.pod = crate::backend::PodIdentity {
+            namespace: "default".into(),
+            name: "p".into(),
+            uid: "u".into(),
+            container_name: "c".into(),
+            init: false,
+        };
+        let shown = runtime
+            .start(&spec)
+            .await
+            .expect_err("no containerd here")
+            .to_string();
+        assert!(shown.contains("/nonexistent/containerd.sock"), "{shown}");
+        assert!(!shown.contains("podman"), "{shown}");
+    }
+
     #[test]
-    fn a_class_on_a_refused_backend_refuses_the_node_at_construction() {
-        expect_cri_refused(with_oci_class(KubeletBackendKind::Cri));
+    fn a_cri_endpoint_that_is_not_a_unix_socket_refuses_the_node() {
+        let refused = with_class(NodeRuntime {
+            cri_endpoint: Some("tcp://10.0.0.1:1234".to_string()),
+            ..node(KubeletBackendKind::Cri)
+        });
+        assert!(
+            matches!(refused, Err(BackendRefused::CriEndpoint(_))),
+            "{:?}",
+            refused.map(|r| r.name())
+        );
     }
 
     #[test]
@@ -503,56 +563,28 @@ mod tests {
         assert_eq!(rt.name(), "podman");
     }
 
-    // ── T5.9: CRI is refused at construction ──────────────────────────────
+    // ── T5.9: CRI is admitted once no gap remains ─────────────────────────
 
-    /// The refusal `cri` must produce, or a panic naming the runtime that was
-    /// built instead.
-    fn expect_cri_refused(built: Result<Arc<dyn ContainerRuntime>, BackendRefused>) -> CriGaps {
-        match built {
-            Err(BackendRefused::CriIncomplete { missing }) => missing,
-            Err(other) => panic!("`cri` must be refused for its gaps, not: {other}"),
-            Ok(rt) => panic!(
-                "`cri` must be refused at construction, but a `{}` runtime was built",
-                rt.name()
-            ),
-        }
+    #[test]
+    fn cri_is_admitted_once_no_gap_remains() {
+        assert_eq!(crate::cri_backend::UNSUPPORTED, &[]);
+        assert_eq!(construction_refusal(KubeletBackendKind::Cri), None);
     }
 
     #[test]
-    fn cri_is_refused_at_construction_with_a_typed_reason() {
-        let missing = expect_cri_refused(make_container_runtime(KubeletBackendKind::Cri, None));
-        assert_eq!(missing.as_slice(), crate::cri_backend::UNSUPPORTED);
-    }
-
-    #[test]
-    fn cri_is_refused_on_the_constructor_the_runtime_boots_through() {
-        // engenho-runtime's build_backend calls this one, with the apiserver
-        // coordinates. A refusal on the other constructor alone would leave
-        // the boot path open.
-        let missing = expect_cri_refused(make_container_runtime_with_apiserver(
+    fn cri_is_built_on_the_constructor_the_runtime_boots_through() {
+        make_container_runtime_with_apiserver(
             KubeletBackendKind::Cri,
             Some("/opt/podman/bin/podman"),
             Some(("10.43.0.1".to_string(), 443)),
-        ));
-        assert_eq!(missing.as_slice(), crate::cri_backend::UNSUPPORTED);
-    }
-
-    #[test]
-    fn the_refusal_is_decided_before_anything_is_probed() {
-        // Pure: a config can be checked before boot, and the answer does not
-        // depend on whether this host runs containerd.
-        let refused = construction_refusal(KubeletBackendKind::Cri).expect("cri is refused");
-        let BackendRefused::CriIncomplete { missing } = &refused else {
-            panic!("cri is refused for its gaps: {refused}");
-        };
-        assert_eq!(missing.as_slice(), crate::cri_backend::UNSUPPORTED);
+        )
+        .expect("cri constructs");
     }
 
     #[test]
     fn no_backend_a_node_runs_today_is_refused() {
-        // rio and plo run podman_api, ryn runs native. The refusal must strand
-        // none of them.
         for kind in [
+            KubeletBackendKind::Cri,
             KubeletBackendKind::PodmanApi,
             KubeletBackendKind::Podman,
             KubeletBackendKind::Fake,
@@ -564,23 +596,6 @@ mod tests {
                 "{kind:?} must not be refused"
             );
         }
-    }
-
-    #[test]
-    fn the_refusal_tells_the_operator_every_gap_and_what_to_select() {
-        let refused = construction_refusal(KubeletBackendKind::Cri).expect("cri is refused");
-        let BackendRefused::CriIncomplete { missing } = &refused else {
-            panic!("cri is refused for its gaps: {refused}");
-        };
-        let shown = refused.to_string();
-        assert!(shown.contains("`cri`"), "names the backend: {shown}");
-        for gap in missing.as_slice() {
-            assert!(shown.contains(&gap.to_string()), "names {gap:?}: {shown}");
-        }
-        assert!(
-            shown.contains("podman_api"),
-            "names a backend that works: {shown}"
-        );
     }
 
     // ── I38/I39: one backend type, refused at parse and at construction ──
@@ -640,14 +655,12 @@ mod tests {
     }
 
     #[test]
-    fn a_config_selecting_cri_never_reaches_the_kubelet() {
-        // The parse boundary refuses first; the construction refusal above is
-        // the second line, for a config built in code that skipped validate.
-        match engenho_config::EngenhoConfig::from_yaml_with_defaults(
+    fn a_config_selecting_cri_reaches_the_kubelet() {
+        let cfg = engenho_config::EngenhoConfig::from_yaml_with_defaults(
             "runtime:\n  kubelet_backend: cri\n",
-        ) {
-            Err(engenho_config::ConfigError::KubeletBackendRefused(_)) => {}
-            other => panic!("`cri` must be refused when the config is parsed, got {other:?}"),
-        }
+        )
+        .expect("`cri` parses");
+        assert_eq!(cfg.runtime.kubelet_backend, KubeletBackendKind::Cri);
+        make_container_runtime(cfg.runtime.kubelet_backend, None).expect("cri constructs");
     }
 }

@@ -1865,16 +1865,26 @@ fn preflight_backend(boot: &BootConfig) -> Result<(), RuntimeError> {
         // node that cannot reach podman unable to run the backend that does
         // not need it.
         CfgBackendKind::Native => return Ok(()),
-        // Reached only once the kubelet ADMITS CRI, which today is never: the
-        // refusal above returns while `cri_backend::UNSUPPORTED` is
-        // non-empty. CRI dials its own endpoint (containerd / CRI-O), so there
-        // is no podman under it to probe.
-        //
-        // pending-cri: an admitted CRI still falls back to podman when no CRI
-        // socket answers (`make_container_runtime_with_apiserver`), so the
-        // probe that matches what gets built is "a CRI socket, else podman".
-        // The `a_cri_node_*` tests fail the day CRI is admitted, and say so.
-        CfgBackendKind::Cri => return Ok(()),
+        CfgBackendKind::Cri => {
+            return match engenho_kubelet::cri::find_endpoint(None) {
+                Some(endpoint) => {
+                    info!(
+                        backend = "cri",
+                        endpoint = endpoint.path(),
+                        "container runtime resolved"
+                    );
+                    Ok(())
+                }
+                None => Err(RuntimeError::ContainerRuntimeUnavailable {
+                    backend: "cri".to_string(),
+                    binary: engenho_kubelet::cri::DEFAULT_ENDPOINTS.join(", "),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "no CRI runtime socket exists; start containerd or CRI-O before engenho",
+                    ),
+                }),
+            };
+        }
         CfgBackendKind::PodmanApi | CfgBackendKind::Podman => {}
     }
     let binary = boot
@@ -2215,6 +2225,7 @@ fn build_backend(boot: &BootConfig) -> Result<Arc<dyn ContainerRuntime>, Runtime
     let default = engenho_kubelet::config_bridge::NodeRuntime {
         kind,
         apiserver: reachability.injectable(),
+        cri_endpoint: None,
     };
     let classes: Vec<_> = boot
         .runtime_classes
@@ -2227,6 +2238,7 @@ fn build_backend(boot: &BootConfig) -> Result<Arc<dyn ContainerRuntime>, Runtime
                 engenho_kubelet::config_bridge::NodeRuntime {
                     kind: kubelet_backend_kind(binding.backend),
                     apiserver,
+                    cri_endpoint: binding.endpoint.clone(),
                 },
             )
         })
@@ -4731,33 +4743,23 @@ mod tests {
         );
     }
 
-    /// ★ I38 / node T5.9: a `cri` node is refused with the kubelet's own
-    /// typed refusal, BEFORE any podman probe.
-    ///
-    /// Regression: preflight probed podman for `Cri`, so a CRI node with no
-    /// podman failed with `ContainerRuntimeUnavailable { backend: "podman" }`,
-    /// an error naming a runtime it was configured not to use, and only a
-    /// node with a working podman reached the refusal. Asserted against a
-    /// podman binary that CANNOT work, so the old order fails here on every
-    /// machine, not only on one without podman.
+    /// ★ I38 / node T5.9: a `cri` node's preflight looks for a CRI socket and
+    /// never probes podman, so its error names the runtime it was configured
+    /// to use. Asserted against a podman binary that cannot work.
     #[test]
-    fn a_cri_node_is_refused_before_any_podman_probe() {
+    fn a_cri_node_is_preflighted_on_its_cri_socket_never_on_podman() {
         let mut config = super::EngenhoConfig::prescribed_default();
         config.runtime.kubelet_backend = super::CfgBackendKind::Cri;
         config.runtime.podman_binary = Some("/nonexistent/definitely-not-podman".to_string());
-        let expected =
-            engenho_kubelet::config_bridge::construction_refusal(super::KubeletBackendKind::Cri)
-                .expect(
-                    "CRI is refused while cri_backend::UNSUPPORTED is non-empty. Once it is \
-             admitted this premise is gone: give preflight_backend's Cri arm the \
-             probe its pending-cri note names, then rewrite this test",
-                );
-        match super::preflight_backend(&read(&config)) {
-            Err(super::RuntimeError::BackendRefused(refused)) => assert_eq!(
-                refused, expected,
-                "the node must carry the kubelet's refusal verbatim"
-            ),
-            other => panic!("a cri node must fail with the typed refusal, got {other:?}"),
+        match (
+            super::preflight_backend(&read(&config)),
+            engenho_kubelet::cri::find_endpoint(None),
+        ) {
+            (Ok(()), Some(_)) => {}
+            (Err(super::RuntimeError::ContainerRuntimeUnavailable { backend, .. }), None) => {
+                assert_eq!(backend, "cri", "the error names the configured runtime");
+            }
+            (other, socket) => panic!("socket {socket:?}: unexpected preflight {other:?}"),
         }
     }
 
@@ -4805,6 +4807,7 @@ mod tests {
             .push(engenho_config::RuntimeClassBinding {
                 name: "oci".to_string(),
                 backend: super::CfgBackendKind::PodmanApi,
+                endpoint: None,
             });
         let boot = read(&config);
         super::preflight_backend(&boot).expect("a class backend never stops the node booting");

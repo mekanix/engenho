@@ -45,18 +45,14 @@ pub enum KubeletBackendKind {
     /// none of them speaks podman's libpod API, so a kubelet that can only
     /// drive podman is locked to one runtime.
     ///
-    /// ★ REFUSED (T5.9, pending-cri). The CRI backend still silently drops
-    /// part of every Pod it runs, so [`RuntimeConfig::validate`] rejects this
-    /// arm with [`ConfigError::KubeletBackendRefused`] — every path that
-    /// parses a config refuses it before anything boots. The kubelet refuses
-    /// to construct it too, and its refusal names each missing part; this
-    /// crate does not depend on the kubelet and does not copy that list. See
-    /// [`Self::selection_refusal`] for how the two refusals are held to one
-    /// answer.
+    /// Admitted (T5.9 closed): the kubelet's CRI backend carries every part
+    /// of a Pod it was audited against. Were a gap to reopen, the kubelet's
+    /// refusal and [`Self::selection_refusal`] are held to one answer by a
+    /// test, and both turn back on together.
     ///
-    /// The variant is kept (★★ MODULARIZE, DON'T DELETE), so `cri` still
-    /// parses to this typed refusal rather than to an unknown-variant error.
-    /// It dials the well-known CRI sockets; there is no endpoint setting.
+    /// As the node's backend it dials the first well-known CRI socket that
+    /// exists; a runtime class bound to `cri` may name its own socket
+    /// ([`RuntimeClassBinding::endpoint`]).
     Cri,
     /// podman over its libpod REST API on the unix socket — **the default**.
     ///
@@ -116,8 +112,7 @@ impl KubeletBackendKind {
     #[must_use]
     pub const fn selection_refusal(self) -> Option<KubeletBackendRefusal> {
         match self {
-            Self::Cri => Some(KubeletBackendRefusal::CriIncomplete),
-            Self::PodmanApi | Self::Podman | Self::Fake | Self::Native => None,
+            Self::Cri | Self::PodmanApi | Self::Podman | Self::Fake | Self::Native => None,
         }
     }
 }
@@ -131,6 +126,11 @@ pub const RESERVED_RUNTIME_CLASSES: &[&str] = &["wasm"];
 pub struct RuntimeClassBinding {
     pub name: String,
     pub backend: KubeletBackendKind,
+    /// For a `cri` class, the runtime socket that serves it
+    /// (`unix:///run/containerd/containerd.sock`); absent takes the first
+    /// well-known socket that exists. Refused for any other backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
 }
 
 fn runtime_class_refusal(class: &str, kind: KubeletBackendKind) -> Option<String> {
@@ -154,13 +154,30 @@ fn runtime_class_refusal(class: &str, kind: KubeletBackendKind) -> Option<String
     kind.selection_refusal().map(|refusal| refusal.to_string())
 }
 
+fn endpoint_refusal(binding: &RuntimeClassBinding) -> Option<String> {
+    let endpoint = binding.endpoint.as_deref()?;
+    if binding.backend != KubeletBackendKind::Cri {
+        return Some(format!(
+            "`{}` names an endpoint, which only a `cri` class dials",
+            binding.name
+        ));
+    }
+    let path = endpoint.strip_prefix("unix://").unwrap_or(endpoint);
+    (!path.starts_with('/')).then(|| {
+        format!(
+            "`{}`'s endpoint {endpoint:?} is not a unix socket path (`unix:///path`)",
+            binding.name
+        )
+    })
+}
+
 /// Why a config may not select a kubelet backend.
 ///
 /// Carried by [`ConfigError::KubeletBackendRefused`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum KubeletBackendRefusal {
-    /// `cri`: the CRI backend still silently drops part of every Pod it runs,
-    /// and the kubelet refuses to construct it (pending-cri).
+    /// `cri`, were the kubelet's CRI backend to drop part of a Pod again: not
+    /// produced while its gap list is empty.
     #[error(
         "`cri` is refused until the CRI backend carries every part of a Pod \
          (pending-cri; the kubelet's own refusal names each missing part); \
@@ -953,6 +970,7 @@ impl RuntimeConfig {
                 Some(format!("`{}` is bound twice", binding.name))
             } else {
                 runtime_class_refusal(&binding.name, binding.backend)
+                    .or_else(|| endpoint_refusal(binding))
             };
             if let Some(reason) = refusal {
                 return Err(ConfigError::InvalidField {
@@ -1033,9 +1051,7 @@ mod backend_kind_wire {
     /// failure is at DAEMON START on the node, long after the nix build went
     /// green.
     ///
-    /// `cri` is a wire name here and deliberately absent from the nix enum:
-    /// [`super::RuntimeConfig::validate`] refuses it (T5.9), so nix refuses it
-    /// at eval rather than render a config the daemon will not start on.
+    /// `cri` is offered by the nix enum too, now that the kubelet admits it.
     #[test]
     fn the_wire_names_are_exactly_what_the_nix_enum_offers() {
         let cases = [
@@ -1528,8 +1544,8 @@ mod visibility_tests {
     }
 }
 
-/// T5.9 at the parse boundary: `kubelet_backend: cri` is refused when the
-/// config is parsed, and nothing a node runs today is.
+/// T5.9 at the parse boundary: every backend parses, `cri` included, and the
+/// refusal a reopened gap would bring back still reads as it must.
 #[cfg(test)]
 mod backend_refusal {
     use super::{KubeletBackendKind, KubeletBackendRefusal};
@@ -1537,35 +1553,16 @@ mod backend_refusal {
     use shikumi::TieredConfig;
 
     #[test]
-    fn yaml_selecting_cri_is_refused_when_the_config_is_parsed() {
-        match EngenhoConfig::from_yaml_with_defaults("runtime:\n  kubelet_backend: cri\n") {
-            Err(ConfigError::KubeletBackendRefused(KubeletBackendRefusal::CriIncomplete)) => {}
-            other => panic!("`kubelet_backend: cri` must be refused at parse, got {other:?}"),
-        }
-    }
-
-    /// The struct path too: a config built in code (as `Runtime::start_with_backend`
-    /// callers do) is refused by the same `validate` every parse path runs.
-    #[test]
-    fn a_config_built_in_code_with_cri_fails_validation() {
+    fn a_config_built_in_code_with_cri_validates() {
         let mut cfg = EngenhoConfig::prescribed_default();
         cfg.runtime.kubelet_backend = KubeletBackendKind::Cri;
-        assert!(
-            matches!(
-                cfg.validate(),
-                Err(ConfigError::KubeletBackendRefused(
-                    KubeletBackendRefusal::CriIncomplete
-                ))
-            ),
-            "validate must refuse cri"
-        );
+        cfg.validate().expect("cri is admitted");
     }
 
-    /// rio and plo run `podman_api`, ryn runs `native`: the refusal strands
-    /// none of them, nor the shell-out or fake backends.
     #[test]
-    fn every_backend_a_node_can_run_still_parses() {
+    fn every_backend_parses() {
         let cases = [
+            ("cri", KubeletBackendKind::Cri),
             ("podman_api", KubeletBackendKind::PodmanApi),
             ("podman", KubeletBackendKind::Podman),
             ("fake", KubeletBackendKind::Fake),
@@ -1861,13 +1858,48 @@ mod runtime_classes {
             [RuntimeClassBinding {
                 name: "oci".into(),
                 backend: KubeletBackendKind::PodmanApi,
+                endpoint: None,
             }]
         );
     }
 
     #[test]
-    fn a_class_is_refused_for_a_refused_backend_a_reserved_name_a_bad_label_or_a_second_binding() {
-        assert!(refused(&one("oci", "cri")).contains("cri"));
+    fn two_cri_classes_name_two_runtime_sockets() {
+        let cfg = EngenhoConfig::from_yaml_with_defaults(
+            "runtime:\n  runtime_classes:\n    - name: containerd\n      backend: cri\n      endpoint: unix:///run/containerd/containerd.sock\n    - name: crio\n      backend: cri\n      endpoint: /run/crio/crio.sock\n",
+        )
+        .expect("parses");
+        let endpoints: Vec<_> = cfg
+            .runtime
+            .runtime_classes
+            .iter()
+            .map(|b| (b.name.as_str(), b.backend, b.endpoint.as_deref()))
+            .collect();
+        assert_eq!(
+            endpoints,
+            [
+                (
+                    "containerd",
+                    KubeletBackendKind::Cri,
+                    Some("unix:///run/containerd/containerd.sock")
+                ),
+                ("crio", KubeletBackendKind::Cri, Some("/run/crio/crio.sock")),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_endpoint_is_refused_off_cri_and_off_a_unix_socket() {
+        let with = |backend: &str, endpoint: &str| {
+            format!("{}      endpoint: {endpoint}\n", one("oci", backend))
+        };
+        assert!(refused(&with("podman_api", "/run/podman/podman.sock")).contains("only a `cri`"));
+        assert!(refused(&with("cri", "tcp://10.0.0.1:1234")).contains("unix socket"));
+    }
+
+    #[test]
+    fn a_class_is_refused_for_a_reserved_name_a_bad_label_or_a_second_binding() {
+        assert!(EngenhoConfig::from_yaml_with_defaults(&one("oci", "cri")).is_ok());
         assert!(refused(&one("wasm", "podman_api")).contains("wasm"));
         assert!(refused(&one("Oci_1", "podman_api")).contains("Oci_1"));
         assert!(

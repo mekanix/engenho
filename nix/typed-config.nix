@@ -239,12 +239,7 @@ in
         workload.
       '';
 
-      # `cri` is deliberately NOT offered. engenho refuses it when its config is
-      # parsed (T5.9, pending-cri: the CRI backend still drops part of every
-      # Pod), so offering it here would let a green eval render a config the
-      # daemon will not start on. It returns to this list when engenho lifts
-      # that refusal (engenho-config `KubeletBackendKind::selection_refusal`).
-      kubeletBackend = optional (types.enum [ "podman_api" "podman" "fake" "native" ]) ''
+      kubeletBackend = optional (types.enum [ "cri" "podman_api" "podman" "fake" "native" ]) ''
         Container runtime the kubelet drives.
 
         `native` runs each container as a NATIVE HOST PROCESS out of a realised
@@ -282,8 +277,12 @@ in
         `fake` runs NOTHING — the mock backend, correct for a
         control-plane-only node and wrong anywhere pods must actually run.
 
-        `cri` is not offered: engenho refuses it when its config is parsed,
-        because its CRI backend still drops part of every Pod (pending-cri).
+        `cri` drives a CRI runtime (containerd, CRI-O) over its gRPC socket,
+        the interface upstream's kubelet speaks. engenho dials the first
+        well-known socket that exists (`/run/containerd/containerd.sock`, then
+        `/run/crio/crio.sock`) and refuses to start when none does. The
+        runtime attaches each pod to its own CNI network and reports the pod
+        IP; serve its CNI configuration with the runtime.
 
         ★ Both podman arms drive the SAME container store; the difference is
         entirely client-side. Switching between them does not migrate, restart
@@ -354,7 +353,16 @@ in
       runtimeClasses = optional (types.listOf (types.submodule {
         options = {
           name = mkOption { type = types.str; };
-          backend = mkOption { type = types.enum [ "podman_api" "podman" "fake" "native" ]; };
+          backend = mkOption { type = types.enum [ "cri" "podman_api" "podman" "fake" "native" ]; };
+          endpoint = mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            description = ''
+              For a `cri` class, the runtime socket that serves it, e.g.
+              `unix:///run/crio/crio.sock`. Null takes the first well-known
+              socket that exists. Refused for any other backend.
+            '';
+          };
         };
       })) ''
         Runtime classes this node serves beside `kubeletBackend`, each a

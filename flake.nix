@@ -312,10 +312,13 @@
             native = runtime.kubeletBackend == "native";
             nativeDelegated = native && runtime.nativeCgroups != "off";
             outlive = native && runtime.nativeWorkloads == "outlive";
+            cri = runtime.kubeletBackend == "cri"
+              || lib.any (c: c.backend == "cri") (if runtime.runtimeClasses == null then [ ] else runtime.runtimeClasses);
             killMode = if outlive then "process" else "control-group";
             serviceConfig = config.systemd.services.engenho-daemon.serviceConfig;
           in
           lib.mkIf (cfg.daemon.enable or false) {
+            systemd.services.engenho-daemon.after = lib.mkIf cri [ "containerd.service" "crio.service" ];
             systemd.services.engenho-daemon.serviceConfig = {
               Delegate = lib.mkIf nativeDelegated "yes";
               KillMode = lib.mkIf outlive (lib.mkOverride 90 "process");

@@ -129,7 +129,7 @@ impl std::fmt::Display for CriGap {
 /// These are the drops that change what a Pod declared, audited field by
 /// field against `ContainerConfig` and `PodSandboxConfig`. `network_aliases`
 /// and `host_add` are podman-network concepts CRI has no field for.
-pub const UNSUPPORTED: &[CriGap] = &[CriGap::PullAuth];
+pub const UNSUPPORTED: &[CriGap] = &[];
 
 /// A NON-EMPTY set of [`CriGap`]s — what a construction refusal carries.
 ///
@@ -250,39 +250,32 @@ impl CriBackend {
     /// Select an endpoint without connecting to it.
     ///
     /// Probes `endpoint` if given, else the upstream default order, and takes
-    /// the first socket that EXISTS. Existence is not reachability — the dial
-    /// happens on first use and its failure is a typed error there, because a
-    /// runtime that is installed but not yet up at kubelet start is a normal
-    /// boot ordering, not a reason to refuse to run.
-    ///
-    /// `pub(crate)` because it is this type's only constructor: outside this
-    /// crate the one way to a CRI runtime is [`crate::config_bridge`], which
-    /// refuses it while [`UNSUPPORTED`] is non-empty (T5.9).
+    /// the first socket that EXISTS ([`crate::cri::find_endpoint`]).
+    /// Existence is not reachability: the dial happens on first use and its
+    /// failure is a typed error there.
     #[must_use]
-    pub(crate) fn discover(endpoint: Option<&str>) -> Option<Self> {
-        let candidates: Vec<String> = match endpoint {
-            Some(e) => vec![e.to_string()],
-            None => crate::cri::DEFAULT_ENDPOINTS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-        };
-        for raw in candidates {
-            let Some(ep) = Endpoint::parse(&raw) else {
-                continue;
-            };
-            if std::path::Path::new(ep.path()).exists() {
-                return Some(Self {
-                    endpoint: ep,
-                    channel: OnceCell::new(),
-                    sandboxes: Mutex::new(BTreeMap::new()),
-                    container_pod: Mutex::new(BTreeMap::new()),
-                    grace: Mutex::new(BTreeMap::new()),
-                    kubernetes_service: None,
-                });
-            }
+    pub fn discover(endpoint: Option<&str>) -> Option<Self> {
+        crate::cri::find_endpoint(endpoint).map(Self::over)
+    }
+
+    /// A backend for exactly `endpoint`, whether or not its socket exists
+    /// yet: a runtime class bound to one runtime's socket is never served by
+    /// another, and a socket that is not up answers each call with the dial
+    /// error that names it.
+    #[must_use]
+    pub fn at(endpoint: &str) -> Option<Self> {
+        Endpoint::parse(endpoint).map(Self::over)
+    }
+
+    fn over(endpoint: Endpoint) -> Self {
+        Self {
+            endpoint,
+            channel: OnceCell::new(),
+            sandboxes: Mutex::new(BTreeMap::new()),
+            container_pod: Mutex::new(BTreeMap::new()),
+            grace: Mutex::new(BTreeMap::new()),
+            kubernetes_service: None,
         }
-        None
     }
 
     /// The endpoint this backend will dial.
@@ -827,10 +820,19 @@ fn sandbox_config(key: &PodKey, spec: &ContainerSpec, host_resolv: &str) -> v1::
 }
 
 /// The `PullImageRequest` for `spec`'s image.
-fn pull_request(_spec: &ContainerSpec, image: v1::ImageSpec) -> v1::PullImageRequest {
+///
+/// Carries the credential the pod's `imagePullSecrets` name for the image's
+/// registry, the one the kubelet resolved when it read the pod.
+fn pull_request(spec: &ContainerSpec, image: v1::ImageSpec) -> v1::PullImageRequest {
     v1::PullImageRequest {
         image: Some(image),
-        auth: None,
+        auth: spec.pull_auth.as_ref().map(|a| v1::AuthConfig {
+            username: a.username.clone(),
+            password: a.password.clone(),
+            auth: a.auth.clone(),
+            server_address: a.server.clone(),
+            ..Default::default()
+        }),
         sandbox_config: None,
     }
 }
@@ -1150,14 +1152,7 @@ mod tests {
 
     /// A backend that has never dialled, for the pure paths.
     fn unconnected() -> CriBackend {
-        CriBackend {
-            endpoint: Endpoint("/nonexistent.sock".into()),
-            channel: OnceCell::new(),
-            sandboxes: Mutex::new(BTreeMap::new()),
-            container_pod: Mutex::new(BTreeMap::new()),
-            grace: Mutex::new(BTreeMap::new()),
-            kubernetes_service: None,
-        }
+        CriBackend::at("/nonexistent.sock").expect("an absolute path parses")
     }
 
     /// A Pod container that declares what every [`CriGap`] is about: a volume
@@ -1585,6 +1580,28 @@ mod tests {
             format!("{err}").contains("pod identity"),
             "must name the cause: {err}"
         );
+    }
+
+    #[test]
+    fn a_refusal_names_every_outstanding_gap_and_a_backend_that_works() {
+        let missing = CriGaps::nonempty(&[CriGap::Logs, CriGap::Dns]).expect("two gaps");
+        let shown = crate::config_bridge::BackendRefused::CriIncomplete { missing }.to_string();
+        for gap in missing.as_slice() {
+            assert!(shown.contains(&gap.to_string()), "names {gap:?}: {shown}");
+        }
+        assert!(
+            shown.contains("`cri`") && shown.contains("podman_api"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_bound_endpoint_is_kept_whether_or_not_its_socket_exists() {
+        assert_eq!(
+            CriBackend::at("unix:///run/crio/crio.sock").map(|b| b.endpoint_path().to_string()),
+            Some("/run/crio/crio.sock".to_string())
+        );
+        assert!(CriBackend::at("tcp://10.0.0.1:1234").is_none());
     }
 
     #[test]
