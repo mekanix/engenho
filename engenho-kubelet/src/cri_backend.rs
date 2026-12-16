@@ -94,7 +94,7 @@ impl std::fmt::Display for CriGap {
 /// Not claimed exhaustive: these are the drops that change what a Pod
 /// declared. `network_aliases` and `host_add` are podman-network concepts
 /// CRI has no field for.
-pub const UNSUPPORTED: &[CriGap] = &[CriGap::PodIp, CriGap::Confinement];
+pub const UNSUPPORTED: &[CriGap] = &[CriGap::Confinement];
 
 /// A NON-EMPTY set of [`CriGap`]s — what a construction refusal carries.
 ///
@@ -175,6 +175,16 @@ impl PodKey {
     }
 }
 
+/// A sandbox this backend created, and the pod IP its runtime reported.
+#[derive(Clone, Debug)]
+struct Sandbox {
+    id: String,
+    /// Read once, from `PodSandboxStatus`, right after `RunPodSandbox`: the
+    /// address belongs to the sandbox and is stable across its containers'
+    /// restarts.
+    ip: Option<String>,
+}
+
 /// The kubelet's CRI client.
 pub struct CriBackend {
     endpoint: Endpoint,
@@ -185,7 +195,7 @@ pub struct CriBackend {
     /// and mirrors `PodmanApiBackend::discover`, which likewise decides the
     /// endpoint synchronously by stat-ing it and does its I/O later.
     channel: OnceCell<Channel>,
-    sandboxes: Mutex<BTreeMap<PodKey, String>>,
+    sandboxes: Mutex<BTreeMap<PodKey, Sandbox>>,
     /// Which sandbox each container id belongs to, so `remove` can drop a
     /// sandbox whose last container is gone.
     container_pod: Mutex<BTreeMap<String, PodKey>>,
@@ -306,8 +316,8 @@ impl CriBackend {
             )));
         }
         let key = PodKey::of(&spec.pod);
-        if let Some(id) = self.sandboxes.lock().await.get(&key) {
-            return Ok((key, id.clone()));
+        if let Some(sandbox) = self.sandboxes.lock().await.get(&key) {
+            return Ok((key, sandbox.id.clone()));
         }
         let cfg = v1::PodSandboxConfig {
             metadata: Some(v1::PodSandboxMetadata {
@@ -320,9 +330,8 @@ impl CriBackend {
             log_directory: key.log_directory(),
             ..Default::default()
         };
-        let resp = self
-            .runtime()
-            .await?
+        let mut rt = self.runtime().await?;
+        let resp = rt
             .run_pod_sandbox(v1::RunPodSandboxRequest {
                 config: Some(cfg),
                 runtime_handler: String::new(),
@@ -330,11 +339,23 @@ impl CriBackend {
             .await
             .map_err(|e| KubeletError::Backend(format!("RunPodSandbox: {e}")))?
             .into_inner();
+        let status = rt
+            .pod_sandbox_status(v1::PodSandboxStatusRequest {
+                pod_sandbox_id: resp.pod_sandbox_id.clone(),
+                verbose: false,
+            })
+            .await
+            .map_err(|e| KubeletError::Backend(format!("PodSandboxStatus: {e}")))?
+            .into_inner();
+        let sandbox = Sandbox {
+            id: resp.pod_sandbox_id,
+            ip: status.status.as_ref().and_then(sandbox_ip),
+        };
         self.sandboxes
             .lock()
             .await
-            .insert(key.clone(), resp.pod_sandbox_id.clone());
-        Ok((key, resp.pod_sandbox_id))
+            .insert(key.clone(), sandbox.clone());
+        Ok((key, sandbox.id))
     }
 
     /// Stop and remove every sandbox that no longer has a tracked container.
@@ -357,7 +378,7 @@ impl CriBackend {
             .await
             .iter()
             .filter(|(k, _)| !live.contains(*k))
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, v)| (k.clone(), v.id.clone()))
             .collect();
         let mut rt = self.runtime().await?;
         let mut n = 0;
@@ -526,15 +547,25 @@ pub fn lower_mounts(
 
 /// Lower CRI's `ContainerStatus` onto the trait's.
 ///
-/// `pod_ip` is always `None`: a pod IP lives on the SANDBOX
-/// (`PodSandboxStatus.network.ip`), which nothing here reads — see
-/// [`CriGap::PodIp`].
-fn lower_status(st: v1::ContainerStatus) -> ContainerStatus {
+/// A pod IP lives on the SANDBOX, not the container, so it is passed in from
+/// [`sandbox_ip`].
+fn lower_status(st: v1::ContainerStatus, pod_ip: Option<String>) -> ContainerStatus {
     ContainerStatus {
         container_id: st.id,
         state: RunState::from_cri(st.state, st.exit_code),
-        pod_ip: None,
+        pod_ip,
     }
+}
+
+/// The pod IP a runtime reports on a sandbox (`PodSandboxStatus.network.ip`).
+///
+/// An empty string is the proto's absence and reads as `None`: a sandbox on
+/// the node's network namespace carries no address of its own.
+fn sandbox_ip(st: &v1::PodSandboxStatus) -> Option<String> {
+    st.network
+        .as_ref()
+        .map(|n| n.ip.clone())
+        .filter(|ip| !ip.is_empty())
 }
 
 /// Lower typed resources onto CRI's `LinuxContainerResources`.
@@ -684,7 +715,16 @@ impl ContainerRuntime for CriBackend {
         let Some(st) = resp.status else {
             return Ok(None);
         };
-        Ok(Some(lower_status(st)))
+        let pod_ip = match self.container_pod.lock().await.get(container_id) {
+            Some(key) => self
+                .sandboxes
+                .lock()
+                .await
+                .get(key)
+                .and_then(|s| s.ip.clone()),
+            None => None,
+        };
+        Ok(Some(lower_status(st, pod_ip)))
     }
 
     async fn stop(&self, container_id: &str) -> Result<(), KubeletError> {
@@ -951,21 +991,37 @@ mod tests {
 
     #[test]
     fn the_pod_ip_gap_is_declared_iff_no_pod_ip_is_reported() {
-        // Pins one direction honestly: deleting the PodIp entry while status
-        // still reports no IP fails here. Closing the gap will change how a
-        // status is built (the IP comes from the sandbox), and this test with
-        // it.
-        let st = lower_status(v1::ContainerStatus {
-            id: "c1".into(),
-            state: 1,
+        let sandbox = v1::PodSandboxStatus {
+            network: Some(v1::PodSandboxNetworkStatus {
+                ip: "10.88.0.7".into(),
+                ..Default::default()
+            }),
             ..Default::default()
-        });
+        };
+        let st = lower_status(
+            v1::ContainerStatus {
+                id: "c1".into(),
+                state: 1,
+                ..Default::default()
+            },
+            sandbox_ip(&sandbox),
+        );
         assert_eq!(
             st.pod_ip.is_none(),
             UNSUPPORTED.contains(&CriGap::PodIp),
             "a running container reported pod_ip {:?}",
             st.pod_ip
         );
+    }
+
+    #[test]
+    fn a_sandbox_on_the_node_network_reports_no_address_of_its_own() {
+        assert_eq!(sandbox_ip(&v1::PodSandboxStatus::default()), None);
+        let empty = v1::PodSandboxStatus {
+            network: Some(v1::PodSandboxNetworkStatus::default()),
+            ..Default::default()
+        };
+        assert_eq!(sandbox_ip(&empty), None);
     }
 
     #[test]
