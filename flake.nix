@@ -458,6 +458,11 @@
             module = self.nixosModules.engenho;
             package = self.packages.${system}.default;
           };
+          cri-vm = import ./nix/tests/cri-vm.nix {
+            pkgs = pkgsFor system;
+            module = self.nixosModules.engenho;
+            package = self.packages.${system}.default;
+          };
           native-outlive-vm = import ./nix/tests/native-outlive-vm.nix {
             pkgs = pkgsFor system;
             module = self.nixosModules.engenho;
