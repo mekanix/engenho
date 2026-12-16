@@ -129,7 +129,7 @@ impl std::fmt::Display for CriGap {
 /// These are the drops that change what a Pod declared, audited field by
 /// field against `ContainerConfig` and `PodSandboxConfig`. `network_aliases`
 /// and `host_add` are podman-network concepts CRI has no field for.
-pub const UNSUPPORTED: &[CriGap] = &[CriGap::Sysctls, CriGap::PullAuth];
+pub const UNSUPPORTED: &[CriGap] = &[CriGap::PullAuth];
 
 /// A NON-EMPTY set of [`CriGap`]s — what a construction refusal carries.
 ///
@@ -814,6 +814,12 @@ fn sandbox_config(key: &PodKey, spec: &ContainerSpec, host_resolv: &str) -> v1::
                 namespace_options: Some(namespace_options(&spec.confinement)),
                 ..Default::default()
             }),
+            sysctls: spec
+                .sandbox
+                .sysctls
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             ..Default::default()
         }),
         ..Default::default()
