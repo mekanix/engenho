@@ -167,6 +167,7 @@ pub fn make_container_runtime_on_node(
             kind,
             apiserver,
             cri_endpoint: None,
+            cri_handler: None,
         },
         &[],
         podman_binary,
@@ -187,6 +188,9 @@ pub struct NodeRuntime {
     /// For `cri`, the one runtime socket this runtime drives; `None` takes the
     /// first well-known socket that exists.
     pub cri_endpoint: Option<String>,
+    /// For `cri`, the runtime handler sandboxes run under; `None` is the
+    /// runtime's default.
+    pub cri_handler: Option<String>,
 }
 
 #[allow(missing_docs, clippy::missing_errors_doc)]
@@ -207,6 +211,7 @@ pub fn make_container_runtime_with_classes(
             podman_binary,
             runtime.apiserver.clone(),
             runtime.cri_endpoint.as_deref(),
+            runtime.cri_handler.as_deref(),
             native_cgroups,
             native_security,
             native_mounts,
@@ -234,6 +239,7 @@ fn make_one_runtime(
     podman_binary: Option<&str>,
     apiserver: Option<(String, u16)>,
     cri_endpoint: Option<&str>,
+    cri_handler: Option<&str>,
     native_cgroups: NativeCgroups,
     native_security: engenho_config::NativeSecurity,
     native_mounts: engenho_config::NativeMounts,
@@ -325,6 +331,10 @@ fn make_one_runtime(
                     endpoint = b.endpoint_path(),
                     "kubelet driving a CRI runtime over gRPC"
                 );
+                let b = match cri_handler {
+                    Some(handler) => b.with_runtime_handler(handler),
+                    None => b,
+                };
                 Arc::new(match apiserver {
                     Some((h, p)) => b.with_kubernetes_service(h, p),
                     None => b,
@@ -450,6 +460,7 @@ mod tests {
             kind,
             apiserver: None,
             cri_endpoint: None,
+            cri_handler: None,
         }
     }
 
@@ -501,6 +512,7 @@ mod tests {
     async fn a_cri_class_is_served_by_its_own_socket_and_never_by_podman() {
         let runtime = with_class(NodeRuntime {
             cri_endpoint: Some("unix:///nonexistent/containerd.sock".to_string()),
+            cri_handler: None,
             ..node(KubeletBackendKind::Cri)
         })
         .expect("a cri class constructs");
@@ -525,6 +537,7 @@ mod tests {
     fn a_cri_endpoint_that_is_not_a_unix_socket_refuses_the_node() {
         let refused = with_class(NodeRuntime {
             cri_endpoint: Some("tcp://10.0.0.1:1234".to_string()),
+            cri_handler: None,
             ..node(KubeletBackendKind::Cri)
         });
         assert!(

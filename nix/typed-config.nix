@@ -363,6 +363,15 @@ in
               socket that exists. Refused for any other backend.
             '';
           };
+          handler = mkOption {
+            type = types.nullOr types.str;
+            default = null;
+            description = ''
+              For a `cri` class, the runtime handler its sandboxes run under:
+              an OCI runtime the CRI runtime is configured with, e.g. `youki`.
+              Null is the runtime's default. Refused for any other backend.
+            '';
+          };
         };
       })) ''
         Runtime classes this node serves beside `kubeletBackend`, each a

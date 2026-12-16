@@ -242,6 +242,37 @@ fn ensure_log_dir(
     Ok(file)
 }
 
+/// The `RunPodSandboxRequest` for `config` under `handler`.
+fn run_sandbox_request(config: &v1::PodSandboxConfig, handler: &str) -> v1::RunPodSandboxRequest {
+    v1::RunPodSandboxRequest {
+        config: Some(config.clone()),
+        runtime_handler: handler.to_string(),
+    }
+}
+
+/// The `ExecRequest` for a streamed exec; a terminal carries no stderr.
+fn exec_request(container_id: &str, req: &crate::stream::StreamRequest) -> v1::ExecRequest {
+    v1::ExecRequest {
+        container_id: container_id.to_string(),
+        cmd: req.argv.clone(),
+        tty: req.tty,
+        stdin: req.stdin,
+        stdout: req.stdout,
+        stderr: req.stderr && !req.tty,
+    }
+}
+
+/// The `AttachRequest` for an attach; a terminal carries no stderr.
+fn attach_request(container_id: &str, req: &crate::stream::StreamRequest) -> v1::AttachRequest {
+    v1::AttachRequest {
+        container_id: container_id.to_string(),
+        stdin: req.stdin,
+        tty: req.tty,
+        stdout: req.stdout,
+        stderr: req.stderr && !req.tty,
+    }
+}
+
 /// The `CreateContainerRequest` for a container in `sandbox`.
 fn create_request(sandbox: &Sandbox, config: v1::ContainerConfig) -> v1::CreateContainerRequest {
     v1::CreateContainerRequest {
@@ -275,6 +306,77 @@ pub struct CriBackend {
     /// in-cluster client with no service env reports "no kubeconfig", which is
     /// correct-but-useless and is exactly what pangea-operator hit.
     kubernetes_service: Option<(String, u16)>,
+    /// The runtime handler every sandbox is run under: the name of an OCI
+    /// runtime the CRI runtime is configured with (youki, crun, runc). Empty
+    /// is the runtime's default.
+    runtime_handler: String,
+}
+
+/// The label naming the pod a sandbox or container belongs to, upstream's.
+pub const POD_UID_LABEL: &str = "io.kubernetes.pod.uid";
+/// The label naming a container within its pod, upstream's.
+pub const CONTAINER_NAME_LABEL: &str = "io.kubernetes.container.name";
+/// The label marking a sandbox this backend created, so a restarted kubelet
+/// releases only its own.
+pub const MANAGED_LABEL: &str = "engenho.pleme.io/managed";
+
+/// The labels a sandbox for `key` carries.
+fn sandbox_labels(key: &PodKey) -> std::collections::HashMap<String, String> {
+    [
+        (POD_UID_LABEL, key.uid.as_str()),
+        ("io.kubernetes.pod.name", key.name.as_str()),
+        ("io.kubernetes.pod.namespace", key.namespace.as_str()),
+        (MANAGED_LABEL, "true"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+/// The labels a container started for `spec` carries: its pod and its name,
+/// which is how a restarted kubelet finds it again.
+fn container_labels(spec: &ContainerSpec) -> std::collections::HashMap<String, String> {
+    [
+        (POD_UID_LABEL, spec.pod.uid.as_str()),
+        (CONTAINER_NAME_LABEL, spec.pod.container_name.as_str()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+/// The container a previous kubelet left that `start` adopts: a RUNNING one.
+/// A stopped container is replaced, not adopted (`Readoption::AdoptsRunning`).
+fn adoptable(containers: &[v1::Container]) -> Option<&v1::Container> {
+    containers
+        .iter()
+        .find(|c| c.state == v1::ContainerState::ContainerRunning as i32)
+}
+
+/// The sandboxes this backend made whose pod is not among `bound_pods`: what
+/// a restarted kubelet releases.
+fn unclaimed<'a>(
+    sandboxes: &'a [v1::PodSandbox],
+    bound_pods: &std::collections::BTreeSet<String>,
+) -> Vec<&'a str> {
+    sandboxes
+        .iter()
+        .filter(|s| s.labels.get(MANAGED_LABEL).map(String::as_str) == Some("true"))
+        .filter(|s| {
+            s.labels
+                .get(POD_UID_LABEL)
+                .is_none_or(|uid| !bound_pods.contains(uid))
+        })
+        .map(|s| s.id.as_str())
+        .collect()
+}
+
+/// A container's cumulative CPU and working set, from the runtime's stats.
+fn cumulative_of(stats: &v1::ContainerStats) -> Option<crate::usage::Cumulative> {
+    Some(crate::usage::Cumulative {
+        cpu_ns: stats.cpu.as_ref()?.usage_core_nano_seconds.as_ref()?.value,
+        memory_working_set_bytes: stats.memory.as_ref()?.working_set_bytes.as_ref()?.value,
+    })
 }
 
 impl CriBackend {
@@ -306,7 +408,22 @@ impl CriBackend {
             container_pod: Mutex::new(BTreeMap::new()),
             grace: Mutex::new(BTreeMap::new()),
             kubernetes_service: None,
+            runtime_handler: String::new(),
         }
+    }
+
+    /// Builder: run every sandbox under the runtime handler `handler`.
+    #[must_use]
+    pub fn with_runtime_handler(mut self, handler: impl Into<String>) -> Self {
+        self.runtime_handler = handler.into();
+        self
+    }
+
+    /// The runtime handler this backend runs sandboxes under; empty is the
+    /// runtime's default.
+    #[must_use]
+    pub fn runtime_handler(&self) -> &str {
+        &self.runtime_handler
     }
 
     /// The endpoint this backend will dial.
@@ -385,14 +502,38 @@ impl CriBackend {
         let host_resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
         let cfg = sandbox_config(&key, spec, &host_resolv);
         let mut rt = self.runtime().await?;
-        let resp = rt
-            .run_pod_sandbox(v1::RunPodSandboxRequest {
-                config: Some(cfg.clone()),
-                runtime_handler: String::new(),
+        let ready = rt
+            .list_pod_sandbox(v1::ListPodSandboxRequest {
+                filter: Some(v1::PodSandboxFilter {
+                    state: Some(v1::PodSandboxStateValue {
+                        state: v1::PodSandboxState::SandboxReady as i32,
+                    }),
+                    label_selector: [(POD_UID_LABEL.to_string(), key.uid.clone())]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                }),
             })
             .await
-            .map_err(|e| KubeletError::Backend(format!("RunPodSandbox: {e}")))?
-            .into_inner();
+            .map_err(|e| KubeletError::Backend(format!("ListPodSandbox: {e}")))?
+            .into_inner()
+            .items
+            .into_iter()
+            .next()
+            .map(|s| s.id);
+        let sandbox_id = match ready {
+            Some(id) => id,
+            None => {
+                rt.run_pod_sandbox(run_sandbox_request(&cfg, &self.runtime_handler))
+                    .await
+                    .map_err(|e| KubeletError::Backend(format!("RunPodSandbox: {e}")))?
+                    .into_inner()
+                    .pod_sandbox_id
+            }
+        };
+        let resp = v1::RunPodSandboxResponse {
+            pod_sandbox_id: sandbox_id,
+        };
         let status = rt
             .pod_sandbox_status(v1::PodSandboxStatusRequest {
                 pod_sandbox_id: resp.pod_sandbox_id.clone(),
@@ -411,6 +552,41 @@ impl CriBackend {
             .await
             .insert(key.clone(), sandbox.clone());
         Ok((key, sandbox))
+    }
+
+    /// A RUNNING container a previous kubelet left for `spec`'s pod and
+    /// container, adopted: tracked as if this process had started it. A
+    /// stopped one is removed so the create that follows takes its name.
+    async fn adopt(&self, spec: &ContainerSpec) -> Result<Option<ContainerStatus>, KubeletError> {
+        if !spec.pod.is_present() {
+            return Ok(None);
+        }
+        let mut rt = self.runtime().await?;
+        let found = rt
+            .list_containers(v1::ListContainersRequest {
+                filter: Some(v1::ContainerFilter {
+                    label_selector: container_labels(spec),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .map_err(|e| KubeletError::Backend(format!("ListContainers: {e}")))?
+            .into_inner()
+            .containers;
+        let adopted = adoptable(&found).map(|c| c.id.clone());
+        for stale in found.iter().filter(|c| Some(&c.id) != adopted.as_ref()) {
+            rt.remove_container(v1::RemoveContainerRequest {
+                container_id: stale.id.clone(),
+            })
+            .await
+            .map_err(|e| KubeletError::Backend(format!("RemoveContainer {}: {e}", stale.id)))?;
+        }
+        let Some(id) = adopted else {
+            return Ok(None);
+        };
+        let (key, _) = self.sandbox_for(spec).await?;
+        self.track(&id, key, spec).await;
+        self.status(&id).await
     }
 
     /// Record a started container against its pod.
@@ -604,6 +780,7 @@ impl CriBackend {
                 security_context: Some(lower_confinement(&spec.confinement)?),
             }),
             mounts: lower_mounts(&spec.mounts)?,
+            labels: container_labels(spec),
             ..Default::default()
         })
     }
@@ -820,6 +997,7 @@ fn sandbox_config(key: &PodKey, spec: &ContainerSpec, host_resolv: &str) -> v1::
             .unwrap_or_else(|| key.name.clone()),
         dns_config: dns_config(spec, host_resolv),
         log_directory: key.log_directory(),
+        labels: sandbox_labels(key),
         port_mappings: spec
             .sandbox
             .host_ports
@@ -940,23 +1118,79 @@ pub fn linux_resources(r: &crate::backend::Resources) -> Option<v1::LinuxContain
     })
 }
 
-/// Why the CRI backend serves no interactive stream.
-pub const CRI_STREAMING_REFUSAL: &str = "CRI Exec/Attach return a URL on the runtime's streaming \
-     server, and engenho has no client for that server's SPDY/WebSocket protocol; use \
-     `kubectl exec` without -i/-t (served through ExecSync by the batch path) or `crictl exec` \
-     on the node";
-
 #[async_trait]
 impl ContainerRuntime for CriBackend {
     fn name(&self) -> &'static str {
         "cri"
     }
 
-    /// The runtime keeps its containers, but this backend's sandbox map is
-    /// in-process and `start` always creates; nothing here lists the runtime
-    /// to find what a previous kubelet left (`pending-cri-readopt`).
+    /// The runtime keeps its sandboxes and containers across a kubelet
+    /// restart. `start` finds a RUNNING container a previous kubelet left for
+    /// the same pod and container (by upstream's labels) and adopts it, and a
+    /// pod's READY sandbox is reused rather than run again.
     fn readoption(&self) -> crate::backend::Readoption {
-        crate::backend::Readoption::Cannot
+        crate::backend::Readoption::AdoptsRunning
+    }
+
+    /// Stop and remove every sandbox this backend made whose pod no longer
+    /// runs here.
+    async fn release_unclaimed(
+        &self,
+        bound_pods: &std::collections::BTreeSet<String>,
+    ) -> Result<(), KubeletError> {
+        let mut rt = self.runtime().await?;
+        let sandboxes = rt
+            .list_pod_sandbox(v1::ListPodSandboxRequest {
+                filter: Some(v1::PodSandboxFilter {
+                    label_selector: [(MANAGED_LABEL.to_string(), "true".to_string())]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .map_err(|e| KubeletError::Backend(format!("ListPodSandbox: {e}")))?
+            .into_inner()
+            .items;
+        for id in unclaimed(&sandboxes, bound_pods) {
+            rt.stop_pod_sandbox(v1::StopPodSandboxRequest {
+                pod_sandbox_id: id.to_string(),
+            })
+            .await
+            .map_err(|e| KubeletError::Backend(format!("StopPodSandbox {id}: {e}")))?;
+            rt.remove_pod_sandbox(v1::RemovePodSandboxRequest {
+                pod_sandbox_id: id.to_string(),
+            })
+            .await
+            .map_err(|e| KubeletError::Backend(format!("RemovePodSandbox {id}: {e}")))?;
+        }
+        Ok(())
+    }
+
+    async fn usage(&self, container_id: &str) -> Result<crate::usage::Reading, KubeletError> {
+        match self
+            .runtime()
+            .await?
+            .container_stats(v1::ContainerStatsRequest {
+                container_id: container_id.to_string(),
+            })
+            .await
+        {
+            Ok(r) => Ok(
+                match r.into_inner().stats.as_ref().and_then(cumulative_of) {
+                    Some(c) => crate::usage::Reading::Measured(c),
+                    None => crate::usage::Reading::Unmeasurable(format!(
+                        "the CRI runtime reported no CPU or memory counters for {container_id}"
+                    )),
+                },
+            ),
+            Err(s) if s.code() == tonic::Code::NotFound => Err(KubeletError::Backend(format!(
+                "no such container for stats: {container_id}"
+            ))),
+            Err(e) => Ok(crate::usage::Reading::Unmeasurable(format!(
+                "ContainerStats: {e}"
+            ))),
+        }
     }
 
     fn resource_enforcement(&self) -> crate::cgroup::ResourceEnforcement {
@@ -965,8 +1199,7 @@ impl ContainerRuntime for CriBackend {
 
     async fn exec(&self, container_id: &str, argv: &[String]) -> Result<ExecOutcome, KubeletError> {
         // `ExecSync`, not the streaming `Exec`: the trait returns a completed
-        // outcome, and streaming `Exec` returns only a URL that needs a
-        // streaming server engenho deliberately has not built.
+        // outcome, which is what a probe reads.
         let resp = self
             .runtime()
             .await?
@@ -985,38 +1218,47 @@ impl ContainerRuntime for CriBackend {
         ))
     }
 
-    /// Refused by name. CRI's `Exec` answers with a URL on the runtime's own
-    /// streaming server, which upstream's kubelet reverse-proxies the
-    /// client's SPDY or WebSocket connection to; engenho has no client for
-    /// that server's protocol. Serving `ExecSync` instead would hand an
-    /// interactive client batch semantics — a prompt that never echoes.
+    /// CRI's `Exec` answers with a URL on the runtime's streaming server;
+    /// [`crate::cri_stream`] connects to it and the kubelet's WebSocket pump
+    /// proxies the client's session through, as upstream's kubelet does.
     async fn exec_stream(
         &self,
-        _container_id: &str,
-        _req: &crate::stream::StreamRequest,
+        container_id: &str,
+        req: &crate::stream::StreamRequest,
     ) -> Result<crate::stream::StreamSession, KubeletError> {
-        Err(KubeletError::StreamUnsupported {
-            runtime: self.name(),
-            verb: crate::stream::StreamVerb::Exec,
-            reason: CRI_STREAMING_REFUSAL,
-        })
+        let url = self
+            .runtime()
+            .await?
+            .exec(exec_request(container_id, req))
+            .await
+            .map_err(|e| KubeletError::Backend(format!("Exec: {e}")))?
+            .into_inner()
+            .url;
+        crate::cri_stream::connect(&url, req).await
     }
 
-    /// Refused for the same reason as [`Self::exec_stream`]: CRI's `Attach`
-    /// also answers only with a streaming-server URL.
+    /// CRI's `Attach`, through the runtime's streaming server as
+    /// [`Self::exec_stream`].
     async fn attach(
         &self,
-        _container_id: &str,
-        _req: &crate::stream::StreamRequest,
+        container_id: &str,
+        req: &crate::stream::StreamRequest,
     ) -> Result<crate::stream::StreamSession, KubeletError> {
-        Err(KubeletError::StreamUnsupported {
-            runtime: self.name(),
-            verb: crate::stream::StreamVerb::Attach,
-            reason: CRI_STREAMING_REFUSAL,
-        })
+        let url = self
+            .runtime()
+            .await?
+            .attach(attach_request(container_id, req))
+            .await
+            .map_err(|e| KubeletError::Backend(format!("Attach: {e}")))?
+            .into_inner()
+            .url;
+        crate::cri_stream::connect(&url, req).await
     }
 
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerStatus, KubeletError> {
+        if let Some(adopted) = self.adopt(spec).await? {
+            return Ok(adopted);
+        }
         let (key, sandbox) = self.sandbox_for(spec).await?;
         let (image_ref, image) = self.ensure_image(spec, &sandbox).await?;
         verify_non_root(&spec.confinement, image.as_ref())?;
@@ -1614,6 +1856,121 @@ mod tests {
             .open(&file)
             .expect("conmon opens the file without creating its parent");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_sandbox_runs_under_the_backends_runtime_handler() {
+        let spec = audit_spec();
+        let cfg = sandbox_config(&PodKey::of(&spec.pod), &spec, "");
+        assert_eq!(run_sandbox_request(&cfg, "").runtime_handler, "");
+        assert_eq!(run_sandbox_request(&cfg, "youki").runtime_handler, "youki");
+        let b = CriBackend::at("/nonexistent.sock")
+            .expect("endpoint")
+            .with_runtime_handler("youki");
+        assert_eq!(b.runtime_handler(), "youki");
+    }
+
+    #[test]
+    fn sandboxes_and_containers_carry_the_labels_a_restarted_kubelet_finds_them_by() {
+        let spec = audit_spec();
+        let key = PodKey::of(&spec.pod);
+        let cfg = sandbox_config(&key, &spec, "");
+        assert_eq!(cfg.labels.get(POD_UID_LABEL), Some(&key.uid));
+        assert_eq!(
+            cfg.labels.get(MANAGED_LABEL).map(String::as_str),
+            Some("true")
+        );
+        let labels = container_labels(&spec);
+        assert_eq!(labels.get(POD_UID_LABEL), Some(&spec.pod.uid));
+        assert_eq!(
+            labels.get(CONTAINER_NAME_LABEL),
+            Some(&spec.pod.container_name)
+        );
+    }
+
+    #[test]
+    fn a_running_container_is_adopted_and_a_stopped_one_is_not() {
+        let c = |id: &str, state: v1::ContainerState| v1::Container {
+            id: id.into(),
+            state: state as i32,
+            ..Default::default()
+        };
+        let found = [
+            c("exited", v1::ContainerState::ContainerExited),
+            c("running", v1::ContainerState::ContainerRunning),
+        ];
+        assert_eq!(adoptable(&found).map(|c| c.id.as_str()), Some("running"));
+        assert!(adoptable(&found[..1]).is_none());
+        assert_eq!(
+            CriBackend::at("/nonexistent.sock")
+                .expect("endpoint")
+                .readoption(),
+            crate::backend::Readoption::AdoptsRunning
+        );
+    }
+
+    #[test]
+    fn only_this_backends_sandboxes_for_pods_gone_from_the_node_are_released() {
+        let sb = |id: &str, uid: &str, managed: bool| v1::PodSandbox {
+            id: id.into(),
+            labels: [(POD_UID_LABEL, uid)]
+                .into_iter()
+                .chain(managed.then_some((MANAGED_LABEL, "true")))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        };
+        let sandboxes = [
+            sb("kept", "u1", true),
+            sb("gone", "u2", true),
+            sb("foreign", "u3", false),
+        ];
+        let bound = ["u1".to_string()].into_iter().collect();
+        assert_eq!(unclaimed(&sandboxes, &bound), vec!["gone"]);
+    }
+
+    #[test]
+    fn usage_is_read_from_the_runtimes_container_stats() {
+        let stats = v1::ContainerStats {
+            cpu: Some(v1::CpuUsage {
+                usage_core_nano_seconds: Some(v1::UInt64Value { value: 5_000 }),
+                ..Default::default()
+            }),
+            memory: Some(v1::MemoryUsage {
+                working_set_bytes: Some(v1::UInt64Value { value: 4096 }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            cumulative_of(&stats),
+            Some(crate::usage::Cumulative {
+                cpu_ns: 5_000,
+                memory_working_set_bytes: 4096
+            })
+        );
+        assert_eq!(cumulative_of(&v1::ContainerStats::default()), None);
+    }
+
+    #[test]
+    fn a_streamed_exec_and_attach_ask_the_runtime_for_what_the_client_asked() {
+        let req = crate::stream::StreamRequest {
+            argv: vec!["sh".into()],
+            stdin: true,
+            stdout: true,
+            stderr: true,
+            tty: true,
+        };
+        let exec = exec_request("c1", &req);
+        assert_eq!(
+            (exec.cmd.as_slice(), exec.tty, exec.stdin, exec.stderr),
+            (&["sh".to_string()][..], true, true, false)
+        );
+        let attach = attach_request("c1", &crate::stream::StreamRequest { tty: false, ..req });
+        assert_eq!(
+            (attach.stdin, attach.stdout, attach.stderr),
+            (true, true, true)
+        );
     }
 
     #[test]

@@ -216,6 +216,18 @@ let
       ok = ((evalWith { services.engenho.config.runtime.kubeletBackend = "cri"; }).runtime or { }).kubelet_backend or null == "cri";
       got = builtins.toJSON (evalWith { services.engenho.config.runtime.kubeletBackend = "cri"; }); }
 
+    { name = "a-cri-runtime-class-carries-its-handler";
+      ok = (lib.head ((evalWith {
+             services.engenho.config.runtime.runtimeClasses = [
+               { name = "youki"; backend = "cri"; handler = "youki"; }
+             ];
+           }).runtime.runtime_classes)).handler or null == "youki";
+      got = builtins.toJSON (evalWith {
+              services.engenho.config.runtime.runtimeClasses = [
+                { name = "youki"; backend = "cri"; handler = "youki"; }
+              ];
+            }); }
+
     { name = "a-cri-runtime-class-carries-its-endpoint";
       ok = (lib.head ((evalWith {
              services.engenho.config.runtime.runtimeClasses = [

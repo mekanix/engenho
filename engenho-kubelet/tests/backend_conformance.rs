@@ -93,7 +93,7 @@ conformance_matrix! {
     Cri as "cri" => Row::Runs(Contract {
         runtime: "cri",
         needs: Needs::CriSocket,
-        readoption: Readoption::Cannot,
+        readoption: Readoption::AdoptsRunning,
         pod_ip: PodIp::PodNetwork,
         mounts: Mounts::Honoured,
     }),

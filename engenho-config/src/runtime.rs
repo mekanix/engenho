@@ -131,6 +131,12 @@ pub struct RuntimeClassBinding {
     /// well-known socket that exists. Refused for any other backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    /// For a `cri` class, the runtime handler its sandboxes run under: the
+    /// name of an OCI runtime the CRI runtime is configured with (`youki`,
+    /// `crun`). Absent is the runtime's default. Refused for any other
+    /// backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler: Option<String>,
 }
 
 fn runtime_class_refusal(class: &str, kind: KubeletBackendKind) -> Option<String> {
@@ -152,6 +158,26 @@ fn runtime_class_refusal(class: &str, kind: KubeletBackendKind) -> Option<String
         ));
     }
     kind.selection_refusal().map(|refusal| refusal.to_string())
+}
+
+fn handler_refusal(binding: &RuntimeClassBinding) -> Option<String> {
+    let handler = binding.handler.as_deref()?;
+    if binding.backend != KubeletBackendKind::Cri {
+        return Some(format!(
+            "`{}` names a runtime handler, which only a `cri` class passes on",
+            binding.name
+        ));
+    }
+    let name = !handler.is_empty()
+        && handler
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.');
+    (!name).then(|| {
+        format!(
+            "`{}`'s runtime handler {handler:?} is not a handler name (letters, digits, '-', '_', '.')",
+            binding.name
+        )
+    })
 }
 
 fn endpoint_refusal(binding: &RuntimeClassBinding) -> Option<String> {
@@ -971,6 +997,7 @@ impl RuntimeConfig {
             } else {
                 runtime_class_refusal(&binding.name, binding.backend)
                     .or_else(|| endpoint_refusal(binding))
+                    .or_else(|| handler_refusal(binding))
             };
             if let Some(reason) = refusal {
                 return Err(ConfigError::InvalidField {
@@ -1859,6 +1886,7 @@ mod runtime_classes {
                 name: "oci".into(),
                 backend: KubeletBackendKind::PodmanApi,
                 endpoint: None,
+                handler: None,
             }]
         );
     }
@@ -1895,6 +1923,20 @@ mod runtime_classes {
         };
         assert!(refused(&with("podman_api", "/run/podman/podman.sock")).contains("only a `cri`"));
         assert!(refused(&with("cri", "tcp://10.0.0.1:1234")).contains("unix socket"));
+    }
+
+    #[test]
+    fn a_cri_class_takes_a_runtime_handler_and_no_other_class_does() {
+        let with = |backend: &str, handler: &str| {
+            format!("{}      handler: {handler}\n", one("youki", backend))
+        };
+        let cfg = EngenhoConfig::from_yaml_with_defaults(&with("cri", "youki")).unwrap();
+        assert_eq!(
+            cfg.runtime.runtime_classes[0].handler.as_deref(),
+            Some("youki")
+        );
+        assert!(refused(&with("podman_api", "youki")).contains("only a `cri`"));
+        assert!(refused(&with("cri", "\"you ki\"")).contains("handler name"));
     }
 
     #[test]

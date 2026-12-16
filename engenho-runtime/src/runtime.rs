@@ -2240,6 +2240,7 @@ fn build_backend(boot: &BootConfig) -> Result<Arc<dyn ContainerRuntime>, Runtime
         kind,
         apiserver: reachability.injectable(),
         cri_endpoint: None,
+        cri_handler: None,
     };
     let classes: Vec<_> = boot
         .runtime_classes
@@ -2253,6 +2254,7 @@ fn build_backend(boot: &BootConfig) -> Result<Arc<dyn ContainerRuntime>, Runtime
                     kind: kubelet_backend_kind(binding.backend),
                     apiserver,
                     cri_endpoint: binding.endpoint.clone(),
+                    cri_handler: binding.handler.clone(),
                 },
             )
         })
@@ -4836,6 +4838,7 @@ mod tests {
                 name: "oci".to_string(),
                 backend: super::CfgBackendKind::PodmanApi,
                 endpoint: None,
+                handler: None,
             });
         let boot = read(&config);
         super::preflight_backend(&boot).expect("a class backend never stops the node booting");

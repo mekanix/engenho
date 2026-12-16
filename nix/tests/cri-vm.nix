@@ -86,7 +86,35 @@ let
         ];
       };
     }
+    (plain node "chatter" null [ "/bin/sh" "-c" "while true; do echo tick; sleep 1; done" ])
+    (plain node "onyouki" "youki" [ "/bin/sleep" "3600" ])
   ];
+
+  plain = node: name: class: command: {
+    apiVersion = "v1";
+    kind = "Pod";
+    metadata = { inherit name; namespace = "default"; };
+    spec = {
+      nodeName = node;
+      restartPolicy = "Always";
+      terminationGracePeriodSeconds = 1;
+      automountServiceAccountToken = false;
+      securityContext = { runAsUser = 1000; runAsGroup = 1000; runAsNonRoot = true; };
+      containers = [
+        {
+          inherit name command;
+          image = "docker.io/library/conformance:1";
+          imagePullPolicy = "Never";
+          securityContext = { allowPrivilegeEscalation = false; capabilities.drop = [ "ALL" ]; };
+        }
+      ];
+    } // lib.optionalAttrs (class != null) { runtimeClassName = class; };
+  };
+
+  sockets = {
+    containerd = "/run/containerd/containerd.sock";
+    crio = "/run/crio/crio.sock";
+  };
 
   bridge = builtins.toJSON {
     cniVersion = "1.0.0";
@@ -103,8 +131,8 @@ let
     ];
   };
 
-  node = name: runtime: {
-    imports = [ module runtime ];
+  node = name: runtimeModule: {
+    imports = [ module runtimeModule ];
     networking.hostName = name;
     virtualisation = { memorySize = 3072; cores = 2; diskSize = 4096; };
     environment.systemPackages = [ pkgs.kubectl pkgs.jq pkgs.cri-tools ];
@@ -113,12 +141,22 @@ let
       enable = true;
       inherit package;
       daemon.enable = true;
-      config.runtime = { kubeletBackend = "cri"; nodeName = name; };
+      config.runtime = {
+        kubeletBackend = "cri";
+        nodeName = name;
+        runtimeClasses = [ { name = "youki"; backend = "cri"; endpoint = "unix://${sockets.${name}}"; handler = "youki"; } ];
+      };
     };
   };
 
   containerd = {
-    virtualisation.containerd.enable = true;
+    virtualisation.containerd = {
+      enable = true;
+      settings.plugins."io.containerd.grpc.v1.cri".containerd.runtimes.youki = {
+        runtime_type = "io.containerd.runc.v2";
+        options.BinaryName = "${pkgs.youki}/bin/youki";
+      };
+    };
     environment.etc."cni/net.d/10-engenho-cri.conflist".text = bridge;
     systemd.services.conformance-image = {
       wantedBy = [ "multi-user.target" ];
@@ -135,6 +173,11 @@ let
     virtualisation.cri-o = {
       enable = true;
       settings.crio.runtime.log_level = lib.mkForce "debug";
+      settings.crio.runtime.runtimes.youki = {
+        runtime_path = "${pkgs.youki}/bin/youki";
+        runtime_type = "oci";
+        runtime_root = "/run/youki";
+      };
       pauseImage = pauseRef;
       pauseCommand = "/bin/pause";
     };
@@ -160,8 +203,15 @@ pkgs.testers.runNixOSTest {
   testScript = ''
     import json
 
+    K = "KUBECONFIG=/var/lib/engenho/kubeconfig kubectl "
+
     def kubectl(machine, args):
-        return machine.succeed(f"KUBECONFIG=/var/lib/engenho/kubeconfig kubectl {args}")
+        return machine.succeed(K + args)
+
+    def running(machine, pod):
+        machine.wait_until_succeeds(
+            K + f"get pod {pod} -o jsonpath='{{.status.phase}}' | grep -qx Running", timeout=600
+        )
 
     def conform(machine, socket):
         machine.wait_for_unit("engenho-daemon.service")
@@ -196,8 +246,18 @@ pkgs.testers.runNixOSTest {
             f"-o jsonpath='{{.subsets[0].addresses[0].ip}}' | grep -qx {ip}",
             timeout=300,
         )
-        streamed = machine.execute("KUBECONFIG=/var/lib/engenho/kubeconfig kubectl " + "exec conf -- id -u")
-        assert streamed[0] != 0, f"a CRI pod served a stream it declares refused: {streamed[1]!r}"
+        stream = K + "exec"
+        assert machine.succeed(stream + " conf -- id -u").strip() == "1000"
+        assert machine.succeed("echo ping | " + stream + " -i conf -- cat").strip() == "ping"
+        status, _ = machine.execute(stream + " conf -- sh -c 'exit 3'")
+        assert status == 3, f"a streamed exec's exit {status}, the command exited 3"
+
+        running(machine, "chatter")
+        machine.succeed("timeout 30 " + K + "attach chatter | grep -m1 -qx tick")
+
+        machine.wait_until_succeeds(K + "top pod conf --no-headers", timeout=180)
+        top = kubectl(machine, "top pod conf --no-headers").split()
+        assert len(top) >= 3 and top[2].endswith("Mi") and top[2] != "0Mi", f"kubectl top: {top}"
 
         ps = json.loads(machine.succeed(f"{crictl} ps -o json"))["containers"]
         conf = [c for c in ps if c["metadata"]["name"] == "conf"]
@@ -207,7 +267,24 @@ pkgs.testers.runNixOSTest {
         assert spec["root"].get("readonly") is True, spec["root"]
         assert spec["process"]["capabilities"].get("effective", []) == [], spec["process"]["capabilities"]
 
+        running(machine, "onyouki")
+        youki_sandbox = machine.succeed(f"{crictl} pods --name onyouki -q").split()[0]
+        handler = json.loads(machine.succeed(f"{crictl} inspectp {youki_sandbox}"))["status"].get("runtimeHandler")
+        assert handler == "youki", f"the youki pod's sandbox runs under {handler!r}"
+
+        before = conf[0]["id"]
+        restarts = kubectl(machine, "get pod conf -o jsonpath='{.status.containerStatuses[0].restartCount}'").strip()
+        machine.succeed("systemctl restart engenho-daemon.service")
+        machine.wait_for_unit("engenho-daemon.service")
+        machine.wait_until_succeeds(K + "get pod conf", timeout=300)
+        running(machine, "conf")
+        machine.sleep(20)
+        after = [c["id"] for c in json.loads(machine.succeed(f"{crictl} ps -o json"))["containers"] if c["metadata"]["name"] == "conf"]
+        assert after == [before], f"after an engenho restart the runtime runs {after}, it ran {before}"
+        assert kubectl(machine, "get pod conf -o jsonpath='{.status.containerStatuses[0].restartCount}'").strip() == restarts
+        assert machine.succeed(stream + " conf -- id -u").strip() == "1000"
+
     start_all()
-    conform(${runtime}, "${{ containerd = "/run/containerd/containerd.sock"; crio = "/run/crio/crio.sock"; }.${runtime}}")
+    conform(${runtime}, "${sockets.${runtime}}")
   '';
 }

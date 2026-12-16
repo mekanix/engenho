@@ -123,6 +123,9 @@ pub enum FrameError {
     /// The client sent on a server-only channel.
     #[error("client may not send on the {channel:?} channel")]
     ClientMayNotSend { channel: Channel },
+    /// A server sent on a client-only channel.
+    #[error("server may not send on the {channel:?} channel")]
+    ServerMayNotSend { channel: Channel },
     /// A close signal on a protocol that has none (v4 and below).
     #[error("the close channel exists only in {SUBPROTOCOL_V5}")]
     CloseNotInProtocol,
@@ -204,6 +207,43 @@ pub fn exit_status(exit_code: i32) -> serde_json::Value {
     })
 }
 
+/// Decode a server → client frame, as a client of a runtime's streaming
+/// server reads it: only stdout, stderr and the error channel come back.
+///
+/// # Errors
+///
+/// [`FrameError`] naming why the frame is not one a server sends.
+pub fn decode_from_server(bytes: &[u8]) -> Result<Frame, FrameError> {
+    let (&b, rest) = bytes.split_first().ok_or(FrameError::Empty)?;
+    let channel = Channel::from_byte(b).ok_or(FrameError::UnknownChannel { byte: b })?;
+    if channel.client_may_send() {
+        return Err(FrameError::ServerMayNotSend { channel });
+    }
+    Ok(Frame {
+        channel,
+        payload: rest.to_vec(),
+    })
+}
+
+/// The exit code a terminating `Status` carries: the inverse of
+/// [`exit_status`]. `Success` is 0; a `Failure` names its code in the
+/// `ExitCode` cause. `None` for a status that carries no exit (a failure to
+/// run the command at all).
+#[must_use]
+pub fn exit_code_of(status: &serde_json::Value) -> Option<i32> {
+    match status.get("status").and_then(serde_json::Value::as_str) {
+        Some("Success") => Some(0),
+        Some("Failure") => status
+            .pointer("/details/causes")
+            .and_then(serde_json::Value::as_array)?
+            .iter()
+            .find(|c| c.get("reason").and_then(serde_json::Value::as_str) == Some("ExitCode"))
+            .and_then(|c| c.get("message").and_then(serde_json::Value::as_str))
+            .and_then(|m| m.parse().ok()),
+        _ => None,
+    }
+}
+
 /// The newest channel subprotocol: v4 plus the close signal.
 pub const SUBPROTOCOL_V5: &str = "v5.channel.k8s.io";
 
@@ -254,6 +294,35 @@ pub fn negotiate(offered: &str) -> Option<Subprotocol> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_reads_the_exit_a_server_writes() {
+        for code in [0, 1, 3, 127] {
+            assert_eq!(exit_code_of(&exit_status(code)), Some(code));
+        }
+        assert_eq!(
+            exit_code_of(&serde_json::json!({"status": "Failure", "message": "no such container"})),
+            None
+        );
+    }
+
+    #[test]
+    fn a_client_accepts_only_server_channels() {
+        assert_eq!(
+            decode_from_server(&encode(Channel::Stdout, b"hi")),
+            Ok(Frame {
+                channel: Channel::Stdout,
+                payload: b"hi".to_vec()
+            })
+        );
+        assert_eq!(
+            decode_from_server(&encode(Channel::Stdin, b"x")),
+            Err(FrameError::ServerMayNotSend {
+                channel: Channel::Stdin
+            })
+        );
+        assert_eq!(decode_from_server(&[]), Err(FrameError::Empty));
+    }
 
     #[test]
     fn the_channel_bytes_are_upstreams_and_round_trip() {

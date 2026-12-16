@@ -22,7 +22,7 @@
     "engenho-kube-client/Cargo.toml": "13c087c13387687e3eef012b93241130f91e18d2e1bc6a154aebdba25d401d71",
     "engenho-kube-codegen/Cargo.toml": "7ab3d1dc28ff9350251c270452fa2d9d0bac586ab1457d21df2f88654f02e55f",
     "engenho-kube-proto/Cargo.toml": "ceee7a3b75abb4c1dec379a1d8c8bbb2cc1f6b613afd186f4c8eb17bb844493f",
-    "engenho-kubelet/Cargo.toml": "b6874cbf22ca77eb852c69b286a831b97f772dfea629a583d5784572f235826d",
+    "engenho-kubelet/Cargo.toml": "7d136f73875a6dfcfcd199f90c9f26ff2511b62ba2cdd6ff3c783c8c8bed98b7",
     "engenho-mcp/Cargo.toml": "2d34bdb27493966f1ca44828393bae7c7b3efd4585e568e9a6e8f8a0b7919910",
     "engenho-oracle/Cargo.toml": "9b0da2a6c1d469c28eb0617b8d71df0b0bf6db7751596956e0bb74a6ac979984",
     "engenho-revoada/Cargo.toml": "ddc1cee69537a0bc6cbc42d785c59dbbdabdd3ec2c803248f16dfc44afdc1013",
@@ -8065,6 +8065,16 @@
             "features": [
               "full"
             ],
+            "uses_default_features": true,
+            "optional": false,
+            "target": null,
+            "tree": "target"
+          },
+          {
+            "name": "tokio_tungstenite",
+            "package_key": "tokio-tungstenite-0.24.0",
+            "kind": "normal",
+            "features": [],
             "uses_default_features": true,
             "optional": false,
             "target": null,

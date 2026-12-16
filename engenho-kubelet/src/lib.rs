@@ -54,6 +54,7 @@ pub mod config_bridge;
 pub mod cri;
 pub mod cri_backend;
 pub mod cri_log;
+pub mod cri_stream;
 pub mod csi_materializer;
 mod env_ref;
 pub mod error;

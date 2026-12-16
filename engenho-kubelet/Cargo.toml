@@ -50,6 +50,7 @@ miniz_oxide        = "0.8"
 # Splits the port-forward tunnel's WebSocket into a reader and a writer task
 # (src/server.rs); already in the lock as axum's own ws dependency.
 futures-util       = "0.3"
+tokio-tungstenite  = "0.24"
 tatara-wasm        = { version = "0.2.830", features = ["wasi-http"] }
 engenho-blue       = { workspace = true }
 
@@ -68,13 +69,6 @@ tempfile = "3"
 tatara-wasm = { version = "0.2.830", features = ["wasi-http", "fixtures"] }
 engenho-csi = { workspace = true, features = ["test-driver"] }
 proptest = "1"
-# A REAL client for the one test that opens an actual socket. The pure
-# pump tests cannot see a wiring bug — a handler that never upgrades, a
-# subprotocol never echoed back, a frame sent as text instead of binary —
-# and every one of those presents to a user as a hang, not an error.
-# It is already in the lock as one of axum's own ws dependencies, so this
-# costs no new third-party code.
-tokio-tungstenite = "0.24"
 # Upstream prober rows (Kubernetes v1.34.0) and the harness that runs them:
 # tests/oracle_prober.rs. Dev-only, a workspace path crate: no new third-party
 # code.

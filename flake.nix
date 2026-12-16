@@ -138,7 +138,7 @@
           runs = [
             {
               args = [ "-p" "engenho-kubelet" "--lib" "--no-fail-fast" ];
-              harnessArgs = [ "cri" "config_bridge::" "pod_volume::" "pod_sandbox::" "podman_api::" "kubelet::" ];
+              harnessArgs = [ "cri" "config_bridge::" "pod_volume::" "pod_sandbox::" "podman_api::" "kubelet::" "exec_channel::" ];
             }
             { args = [ "-p" "engenho-kubelet" "--test" "backend_conformance" "--no-fail-fast" ]; }
           ];
