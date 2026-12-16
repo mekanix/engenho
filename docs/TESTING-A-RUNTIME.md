@@ -73,10 +73,12 @@ Every fix this function depends on lives in code or declarative config, and a te
 | CNI veths keep their MAC (`05-cri-veth.link`) | nix `engenho-node.nix`, 70c5d4543 | nix regression `vethKeepsItsMac` | CRI-O pods stay Pending where udev sets `MACAddressPolicy=persistent` | Required (CRI-O) |
 | The engenho input carries the `cri` backend | nix `flake.lock` (`nix flake update engenho`), 46d0a878f | the node module's own assertion fails evaluation | the node does not build | Required |
 | Adoption across an engenho restart (labels, `AdoptsRunning`) | engenho `cri_backend.rs`, 83001ad | `a_running_container_is_adopted_and_a_stopped_one_is_not`; the conformance matrix's `cri` row; VM restart step | a restart runs a second copy of every pod | Required in production |
+| A stream ends with a Normal (1000) close | engenho `engenho-kubelet/src/server.rs`, dba8a64 | `a_session_ends_with_a_normal_close_the_v5_client_reads_as_end_of_stream` | kubectl fails every `exec`, `attach` and port-forward after the output arrives, on every backend | Required for exec |
 | Streamed exec and attach through the runtime's streaming server | engenho `engenho-kubelet/src/cri_stream.rs`, 83001ad | the `cri_stream` tests; VM exec and attach steps | `kubectl exec` and `attach` fail on CRI pods | Feature |
 | Usage from `ContainerStats` | engenho `cri_backend.rs`, 83001ad | `usage_is_read_from_the_runtimes_container_stats`; VM `kubectl top` step | `kubectl top` has no CRI pods | Feature |
 | A class runs under a runtime handler | engenho `cri_backend.rs`, `engenho-config/src/runtime.rs`, 83001ad; nix `criHandlerClasses` | `a_sandbox_runs_under_the_backends_runtime_handler`; `a_cri_class_takes_a_runtime_handler_and_no_other_class_does`; VM youki step; nix regression `youkiIsAContainerdRuntime` | a youki class runs on the default OCI runtime | Feature |
 | critest units, their timer and the operator's start permission | nix `engenho-node.nix`, `lib/polkit-start-units.nix`, 70c5d4543 | nix regression (slice, root, socket, timer, `operatorMayStart`) | no runtime conformance results on the node | Testing |
+| The critest results directory exists before the unit opens its log, and critest runs without `-parallel` | nix `engenho-node.nix`, 1123b6070 and the next nix push | nix regression `resultsDirExistsBeforeTheUnitOpensItsLog`, `noGoTestParallelFlag` | the unit fails at start (status 209) or critest exits 1 at once | Testing |
 
 ## Known environment limits
 
