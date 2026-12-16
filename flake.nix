@@ -130,6 +130,21 @@
           inherit (testsCargo) nativeBuildInputs buildInputs;
         };
       }).checks.${system}.tests;
+      criTests = system: (substrate.rust.workspace {
+        src = ./.;
+        inherit prose;
+        member = "engenho";
+        tests.cargo = {
+          runs = [
+            {
+              args = [ "-p" "engenho-kubelet" "--lib" "--no-fail-fast" ];
+              harnessArgs = [ "cri" "config_bridge::" "pod_volume::" "pod_sandbox::" "podman_api::" "kubelet::" ];
+            }
+            { args = [ "-p" "engenho-kubelet" "--test" "backend_conformance" "--no-fail-fast" ]; }
+          ];
+          inherit (testsCargo) nativeBuildInputs buildInputs;
+        };
+      }).checks.${system}.tests;
       propertyStressTests = system: (substrate.rust.workspace {
         src = ./.;
         inherit prose;
@@ -423,6 +438,7 @@
           flake-surface = flakeSurface system;
           property-stress = propertyStressTests system;
           gitops = gitopsTests system;
+          cri = criTests system;
         } // lib.optionalAttrs (lib.hasSuffix "-linux" system) {
           crd-schema-oracle = crdSchemaOracleTests system;
         } // lib.optionalAttrs (builtins.elem system blueComponentSystems) {

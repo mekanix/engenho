@@ -482,8 +482,6 @@ mod tests {
         );
     }
 
-    use crate::cri_backend::CriGap;
-
     #[test]
     fn fake_backend_constructed() {
         let rt =
@@ -523,14 +521,7 @@ mod tests {
     #[test]
     fn cri_is_refused_at_construction_with_a_typed_reason() {
         let missing = expect_cri_refused(make_container_runtime(KubeletBackendKind::Cri, None));
-        assert!(
-            missing.contains(CriGap::Mounts),
-            "the reason names mounts: {missing:?}"
-        );
-        assert!(
-            missing.contains(CriGap::PodIp),
-            "the reason names the pod IP: {missing:?}"
-        );
+        assert_eq!(missing.as_slice(), crate::cri_backend::UNSUPPORTED);
     }
 
     #[test]
@@ -543,7 +534,7 @@ mod tests {
             Some("/opt/podman/bin/podman"),
             Some(("10.43.0.1".to_string(), 443)),
         ));
-        assert!(missing.contains(CriGap::Mounts) && missing.contains(CriGap::PodIp));
+        assert_eq!(missing.as_slice(), crate::cri_backend::UNSUPPORTED);
     }
 
     #[test]

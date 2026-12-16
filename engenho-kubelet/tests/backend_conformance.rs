@@ -89,9 +89,8 @@ macro_rules! conformance_matrix {
 }
 
 conformance_matrix! {
-    // T5.9: refused until the CRI backend sets mounts and pod IPs.
     Cri as "cri" => Row::Refused {
-        names: &[CriGap::Mounts, CriGap::PodIp],
+        names: engenho_kubelet::cri_backend::UNSUPPORTED,
     },
     // rio and plo.
     PodmanApi as "podman_api" => Row::Runs(Contract {

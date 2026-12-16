@@ -94,7 +94,7 @@ impl std::fmt::Display for CriGap {
 /// Not claimed exhaustive: these are the drops that change what a Pod
 /// declared. `network_aliases` and `host_add` are podman-network concepts
 /// CRI has no field for.
-pub const UNSUPPORTED: &[CriGap] = &[CriGap::Mounts, CriGap::PodIp, CriGap::Confinement];
+pub const UNSUPPORTED: &[CriGap] = &[CriGap::PodIp, CriGap::Confinement];
 
 /// A NON-EMPTY set of [`CriGap`]s — what a construction refusal carries.
 ///
@@ -434,7 +434,11 @@ impl CriBackend {
     ///
     /// Pure — no RPC — so what this backend asks the runtime for is readable
     /// in a test. The [`CriGap`] truth tests read it.
-    fn container_config(&self, spec: &ContainerSpec, image_ref: String) -> v1::ContainerConfig {
+    fn container_config(
+        &self,
+        spec: &ContainerSpec,
+        image_ref: String,
+    ) -> Result<v1::ContainerConfig, KubeletError> {
         let mut envs: Vec<v1::KeyValue> = spec
             .env
             .iter()
@@ -461,7 +465,7 @@ impl CriBackend {
         let mut log_path = cname.clone();
         log_path.push_str("/0.log");
 
-        v1::ContainerConfig {
+        Ok(v1::ContainerConfig {
             metadata: Some(v1::ContainerMetadata {
                 name: cname,
                 attempt: 0,
@@ -482,11 +486,42 @@ impl CriBackend {
                 // `spec.confinement` is not lowered: CriGap::Confinement.
                 security_context: None,
             }),
-            // `mounts` is left empty whatever `spec.mounts` holds:
-            // CriGap::Mounts.
+            mounts: lower_mounts(&spec.mounts)?,
             ..Default::default()
-        }
+        })
     }
+}
+
+/// Lower the kubelet's resolved mounts onto CRI's `Mount`.
+///
+/// Every source is a host path the runtime binds, read through the same
+/// [`crate::pod_volume::ResolvedMount::bound_source`] the podman backends
+/// read, so a `subPath` binds the same file on every backend.
+///
+/// # Errors
+/// A runtime-managed named volume: CRI has no volume store and binds host
+/// paths only, so the pod is refused rather than started without it.
+pub fn lower_mounts(
+    mounts: &[crate::pod_volume::ResolvedMount],
+) -> Result<Vec<v1::Mount>, KubeletError> {
+    use crate::pod_volume::BoundSource;
+    mounts
+        .iter()
+        .map(|m| match m.bound_source() {
+            BoundSource::Path(host_path) => Ok(v1::Mount {
+                container_path: m.mount_path.clone(),
+                host_path,
+                readonly: m.read_only,
+                propagation: v1::MountPropagation::PropagationPrivate as i32,
+                ..Default::default()
+            }),
+            BoundSource::Volume(name) => Err(KubeletError::Backend(format!(
+                "the mount at {} is the named volume {name}, and a CRI runtime binds host \
+                 paths only; this node materializes no host path for it",
+                m.mount_path
+            ))),
+        })
+        .collect()
 }
 
 /// Lower CRI's `ContainerStatus` onto the trait's.
@@ -603,7 +638,7 @@ impl ContainerRuntime for CriBackend {
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerStatus, KubeletError> {
         let (key, sandbox_id) = self.sandbox_for(spec).await?;
         let image_ref = self.ensure_image(spec).await?;
-        let cfg = self.container_config(spec, image_ref);
+        let cfg = self.container_config(spec, image_ref)?;
 
         let mut rt = self.runtime().await?;
         let created = rt
@@ -798,7 +833,9 @@ mod tests {
 
     #[test]
     fn the_mounts_gap_is_declared_iff_mounts_are_dropped() {
-        let sent = unconnected().container_config(&declaring_spec(), "sha256:i".into());
+        let sent = unconnected()
+            .container_config(&declaring_spec(), "sha256:i".into())
+            .expect("lowers");
         assert_eq!(
             sent.mounts.is_empty(),
             UNSUPPORTED.contains(&CriGap::Mounts),
@@ -808,9 +845,97 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn every_pod_volume_kind_reaches_create_container_at_its_path() {
+        use crate::pod_volume::{
+            FakeVolumeMaterializer, MountSource, ResolvedMount, VolumeMaterializer,
+        };
+        let files = BTreeMap::from([("k".to_string(), b"v".to_vec())]);
+        let fake = FakeVolumeMaterializer::new();
+        let mut materialized = Vec::new();
+        for volume in ["cfg", "sec", "kube-api-access"] {
+            materialized.push(
+                fake.materialize_files("ns", "p", "u-1", volume, &files)
+                    .await
+                    .expect("materializes"),
+            );
+        }
+        let [cfg, sec, token] = <[MountSource; 3]>::try_from(materialized).expect("three");
+        let mount = |source, path: &str, read_only, sub_path: Option<&str>| ResolvedMount {
+            source,
+            mount_path: path.into(),
+            read_only,
+            sub_path: sub_path.map(str::to_string),
+        };
+        let spec = ContainerSpec {
+            mounts: vec![
+                mount(cfg, "/etc/app/config.yaml", true, Some("/config.yaml")),
+                mount(sec, "/etc/secret", true, None),
+                mount(
+                    MountSource::EmptyDirHostDir("/var/lib/engenho/ed/scratch".into()),
+                    "/scratch",
+                    false,
+                    None,
+                ),
+                mount(
+                    token,
+                    "/var/run/secrets/kubernetes.io/serviceaccount",
+                    true,
+                    None,
+                ),
+            ],
+            ..declaring_spec()
+        };
+        let sent = unconnected()
+            .container_config(&spec, "sha256:i".into())
+            .expect("lowers");
+        let got: Vec<(&str, &str, bool)> = sent
+            .mounts
+            .iter()
+            .map(|m| (m.container_path.as_str(), m.host_path.as_str(), m.readonly))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("/etc/app/config.yaml", "/fake/cfg/config.yaml", true),
+                ("/etc/secret", "/fake/sec", true),
+                ("/scratch", "/var/lib/engenho/ed/scratch", false),
+                (
+                    "/var/run/secrets/kubernetes.io/serviceaccount",
+                    "/fake/kube-api-access",
+                    true
+                ),
+            ]
+        );
+        assert!(
+            sent.mounts
+                .iter()
+                .all(|m| m.propagation == v1::MountPropagation::PropagationPrivate as i32)
+        );
+    }
+
+    #[test]
+    fn a_named_volume_refuses_the_container_rather_than_dropping_the_mount() {
+        let spec = ContainerSpec {
+            mounts: vec![crate::pod_volume::ResolvedMount {
+                source: crate::pod_volume::MountSource::NamedVolume("pgdata".into()),
+                mount_path: "/var/lib/postgresql".into(),
+                read_only: false,
+                sub_path: None,
+            }],
+            ..declaring_spec()
+        };
+        let err = unconnected()
+            .container_config(&spec, "sha256:i".into())
+            .expect_err("a named volume has no host path to bind");
+        assert!(err.to_string().contains("pgdata"), "{err}");
+    }
+
     #[test]
     fn the_confinement_gap_is_declared_iff_the_security_context_is_dropped() {
-        let sent = unconnected().container_config(&declaring_spec(), "sha256:i".into());
+        let sent = unconnected()
+            .container_config(&declaring_spec(), "sha256:i".into())
+            .expect("lowers");
         let lowered = sent
             .linux
             .as_ref()

@@ -250,6 +250,44 @@ pub struct ResolvedMount {
     pub sub_path: Option<String>,
 }
 
+/// What a runtime binds for one [`ResolvedMount`], `subPath` already applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BoundSource {
+    /// A host path: the source directory, or the file or directory a
+    /// `subPath` names inside it.
+    Path(String),
+    /// A runtime-managed named volume. A `subPath` has no host path to join
+    /// against here and is left recorded on the mount.
+    Volume(String),
+}
+
+impl ResolvedMount {
+    /// The source every backend binds for this mount.
+    ///
+    /// A `subPath` binds the file or directory it names inside the volume, not
+    /// the whole volume: a file-shaped `mountPath` with the whole configMap
+    /// directory bound over it reads `Is a directory`. Kubernetes reads the
+    /// `subPath` as relative to the volume, so a leading `/` is dropped.
+    #[must_use]
+    pub fn bound_source(&self) -> BoundSource {
+        match self.source.bind_source() {
+            BindSource::Volume(name) => BoundSource::Volume(name.to_string()),
+            BindSource::Path(path) => {
+                let source = path.display().to_string();
+                let sub = self
+                    .sub_path
+                    .as_deref()
+                    .map(|s| s.trim_start_matches('/'))
+                    .filter(|s| !s.is_empty());
+                BoundSource::Path(match sub {
+                    Some(sub) => format!("{}/{sub}", source.trim_end_matches('/')),
+                    None => source,
+                })
+            }
+        }
+    }
+}
+
 /// The typed volume source the resolver dispatches on — exactly one
 /// populated arm per [`Volume`]. Built by [`PodVolumeSource::from_volume`],
 /// which rejects a Volume carrying >1 source arm as
