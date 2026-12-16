@@ -2171,6 +2171,20 @@ fn advertised_capabilities<'a>(
     )
 }
 
+/// What backs a pod's `emptyDir` on a node whose default backend is `kind`.
+///
+/// A podman volume only where podman is the runtime: a native node has no
+/// podman, and a CRI runtime binds host paths and has no podman volume store,
+/// so both get a host directory.
+const fn empty_dir_backing(kind: CfgBackendKind) -> engenho_kubelet::EmptyDirBacking {
+    match kind {
+        CfgBackendKind::Native | CfgBackendKind::Cri => engenho_kubelet::EmptyDirBacking::HostDir,
+        CfgBackendKind::PodmanApi | CfgBackendKind::Podman | CfgBackendKind::Fake => {
+            engenho_kubelet::EmptyDirBacking::PodmanVolume
+        }
+    }
+}
+
 const fn runtimes_of(kind: CfgBackendKind) -> &'static [SchedRuntime] {
     match kind {
         CfgBackendKind::Native => &[SchedRuntime::Native],
@@ -4434,10 +4448,7 @@ fn build_kubelet(
             Arc::new(
                 engenho_kubelet::PodmanVolumeMaterializer::new()
                     .with_data_root(Area::Volumes.path(&boot.data_dir))
-                    .with_empty_dirs(match boot.kubelet_backend {
-                        CfgBackendKind::Native => engenho_kubelet::EmptyDirBacking::HostDir,
-                        _ => engenho_kubelet::EmptyDirBacking::PodmanVolume,
-                    }),
+                    .with_empty_dirs(empty_dir_backing(boot.kubelet_backend)),
             ),
             csi_drivers.clone(),
             boot.data_dir.clone(),
@@ -4740,6 +4751,23 @@ mod tests {
             "the probe must still catch a broken podman, or skipping it for \
              native proves nothing; and the refusal check before it must not \
              swallow an admitted backend. Got {verdict:?}"
+        );
+    }
+
+    #[test]
+    fn a_cri_node_backs_empty_dir_with_a_host_directory_not_a_podman_volume() {
+        use engenho_kubelet::EmptyDirBacking;
+        assert_eq!(
+            super::empty_dir_backing(super::CfgBackendKind::Cri),
+            EmptyDirBacking::HostDir
+        );
+        assert_eq!(
+            super::empty_dir_backing(super::CfgBackendKind::Native),
+            EmptyDirBacking::HostDir
+        );
+        assert_eq!(
+            super::empty_dir_backing(super::CfgBackendKind::PodmanApi),
+            EmptyDirBacking::PodmanVolume
         );
     }
 
