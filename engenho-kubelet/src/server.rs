@@ -388,7 +388,7 @@ async fn pump_session(
             let _ = socket
                 .send(Message::Binary(backend_failure_frame(&reason)))
                 .await;
-            let _ = socket.close().await;
+            close_normally(&mut socket).await;
             return;
         }
     };
@@ -461,7 +461,7 @@ async fn pump_session(
         None => return,
     };
     let _ = socket.send(Message::Binary(frame)).await;
-    let _ = socket.close().await;
+    close_normally(&mut socket).await;
 }
 
 /// `kubectl port-forward`, in each of the three shapes a client sends:
@@ -723,7 +723,19 @@ async fn pump_port_forward(
             },
         }
     }
-    let _ = socket.close().await;
+    close_normally(&mut socket).await;
+}
+
+/// End a stream with a Normal (1000) close. kubectl's v5 client reads only a
+/// Normal close as the end of its streams; a close with no code (1005) fails
+/// the exec after its output and its status have both arrived.
+async fn close_normally(socket: &mut WebSocket) {
+    let _ = socket
+        .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+            code: axum::extract::ws::close_code::NORMAL,
+            reason: "".into(),
+        })))
+        .await;
 }
 
 async fn healthz() -> impl IntoResponse {
