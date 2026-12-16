@@ -88,6 +88,7 @@ let
     }
     (plain node "chatter" null [ "/bin/sh" "-c" "while true; do echo tick; sleep 1; done" ])
     (plain node "onyouki" "youki" [ "/bin/sleep" "3600" ])
+    (plain node "oncrun" "crun" [ "/bin/sleep" "3600" ])
   ];
 
   plain = node: name: class: command: {
@@ -109,6 +110,13 @@ let
         }
       ];
     } // lib.optionalAttrs (class != null) { runtimeClassName = class; };
+  };
+
+  youki = pkgs.writeShellScript "youki" "exec ${pkgs.youki}/bin/youki --debug \"$@\" 2>>/var/log/youki.log";
+
+  handlers = {
+    youki = youki;
+    crun = "${pkgs.crun}/bin/crun";
   };
 
   sockets = {
@@ -144,7 +152,7 @@ let
       config.runtime = {
         kubeletBackend = "cri";
         nodeName = name;
-        runtimeClasses = [ { name = "youki"; backend = "cri"; endpoint = "unix://${sockets.${name}}"; handler = "youki"; } ];
+        runtimeClasses = lib.mapAttrsToList (h: _: { name = h; backend = "cri"; endpoint = "unix://${sockets.${name}}"; handler = h; }) handlers;
       };
     };
   };
@@ -152,10 +160,10 @@ let
   containerd = {
     virtualisation.containerd = {
       enable = true;
-      settings.plugins."io.containerd.grpc.v1.cri".containerd.runtimes.youki = {
+      settings.plugins."io.containerd.grpc.v1.cri".containerd.runtimes = lib.mapAttrs (_: bin: {
         runtime_type = "io.containerd.runc.v2";
-        options.BinaryName = "${pkgs.youki}/bin/youki";
-      };
+        options.BinaryName = "${bin}";
+      }) handlers;
     };
     environment.etc."cni/net.d/10-engenho-cri.conflist".text = bridge;
     systemd.services.conformance-image = {
@@ -173,11 +181,11 @@ let
     virtualisation.cri-o = {
       enable = true;
       settings.crio.runtime.log_level = lib.mkForce "debug";
-      settings.crio.runtime.runtimes.youki = {
-        runtime_path = "${pkgs.youki}/bin/youki";
+      settings.crio.runtime.runtimes = lib.mapAttrs (h: bin: {
+        runtime_path = "${bin}";
         runtime_type = "oci";
-        runtime_root = "/run/youki";
-      };
+        runtime_root = "/run/${h}";
+      }) handlers;
       pauseImage = pauseRef;
       pauseCommand = "/bin/pause";
     };
@@ -267,10 +275,15 @@ pkgs.testers.runNixOSTest {
         assert spec["root"].get("readonly") is True, spec["root"]
         assert spec["process"]["capabilities"].get("effective", []) == [], spec["process"]["capabilities"]
 
-        running(machine, "onyouki")
-        youki_sandbox = machine.succeed(f"{crictl} pods --name onyouki -q").split()[0]
-        handler = json.loads(machine.succeed(f"{crictl} inspectp {youki_sandbox}"))["status"].get("runtimeHandler")
-        assert handler == "youki", f"the youki pod's sandbox runs under {handler!r}"
+        for pod, want in [("oncrun", "crun"), ("onyouki", "youki")]:
+            try:
+                running(machine, pod)
+            except Exception:
+                print(machine.execute("cat /var/log/youki.log; journalctl -u ${runtime} --no-pager | grep -iE 'youki|crun' | tail -n 30")[1])
+                raise
+            sb = machine.succeed(f"{crictl} pods --name {pod} -q").split()[0]
+            handler = json.loads(machine.succeed(f"{crictl} inspectp {sb}"))["status"].get("runtimeHandler")
+            assert handler == want, f"{pod}'s sandbox runs under {handler!r}, its class names {want!r}"
 
         before = conf[0]["id"]
         restarts = kubectl(machine, "get pod conf -o jsonpath='{.status.containerStatuses[0].restartCount}'").strip()
