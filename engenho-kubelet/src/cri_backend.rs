@@ -218,6 +218,19 @@ struct Sandbox {
     /// address belongs to the sandbox and is stable across its containers'
     /// restarts.
     ip: Option<String>,
+    /// What `RunPodSandbox` was sent. `CreateContainer` and `PullImage` carry
+    /// it again, as upstream's kubelet does: containerd refuses a container
+    /// without it and CRI-O answers "sandbox config is nil".
+    config: v1::PodSandboxConfig,
+}
+
+/// The `CreateContainerRequest` for a container in `sandbox`.
+fn create_request(sandbox: &Sandbox, config: v1::ContainerConfig) -> v1::CreateContainerRequest {
+    v1::CreateContainerRequest {
+        pod_sandbox_id: sandbox.id.clone(),
+        config: Some(config),
+        sandbox_config: Some(sandbox.config.clone()),
+    }
 }
 
 /// The kubelet's CRI client.
@@ -337,7 +350,7 @@ impl CriBackend {
     }
 
     /// The sandbox for this container's pod, creating it if absent.
-    async fn sandbox_for(&self, spec: &ContainerSpec) -> Result<(PodKey, String), KubeletError> {
+    async fn sandbox_for(&self, spec: &ContainerSpec) -> Result<(PodKey, Sandbox), KubeletError> {
         if !spec.pod.is_present() {
             // Refused rather than guessed. Inventing an identity would key a
             // sandbox on "" and silently put unrelated containers in one pod.
@@ -349,14 +362,14 @@ impl CriBackend {
         }
         let key = PodKey::of(&spec.pod);
         if let Some(sandbox) = self.sandboxes.lock().await.get(&key) {
-            return Ok((key, sandbox.id.clone()));
+            return Ok((key, sandbox.clone()));
         }
         let host_resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
         let cfg = sandbox_config(&key, spec, &host_resolv);
         let mut rt = self.runtime().await?;
         let resp = rt
             .run_pod_sandbox(v1::RunPodSandboxRequest {
-                config: Some(cfg),
+                config: Some(cfg.clone()),
                 runtime_handler: String::new(),
             })
             .await
@@ -373,12 +386,13 @@ impl CriBackend {
         let sandbox = Sandbox {
             id: resp.pod_sandbox_id,
             ip: status.status.as_ref().and_then(sandbox_ip),
+            config: cfg,
         };
         self.sandboxes
             .lock()
             .await
             .insert(key.clone(), sandbox.clone());
-        Ok((key, sandbox.id))
+        Ok((key, sandbox))
     }
 
     /// Record a started container against its pod.
@@ -456,6 +470,7 @@ impl CriBackend {
     async fn ensure_image(
         &self,
         spec: &ContainerSpec,
+        sandbox: &Sandbox,
     ) -> Result<(String, Option<v1::Image>), KubeletError> {
         use crate::backend::PullPolicy;
         let policy = spec.pull_policy.unwrap_or(PullPolicy::IfNotPresent);
@@ -487,7 +502,7 @@ impl CriBackend {
             }
             (PullPolicy::Always, _) | (PullPolicy::IfNotPresent | PullPolicy::Missing, None) => {
                 let resp = ic
-                    .pull_image(pull_request(spec, image_spec))
+                    .pull_image(pull_request(spec, image_spec, Some(&sandbox.config)))
                     .await
                     .map_err(|e| KubeletError::Backend(format!("PullImage {}: {e}", spec.image)))?
                     .into_inner();
@@ -823,7 +838,11 @@ fn sandbox_config(key: &PodKey, spec: &ContainerSpec, host_resolv: &str) -> v1::
 ///
 /// Carries the credential the pod's `imagePullSecrets` name for the image's
 /// registry, the one the kubelet resolved when it read the pod.
-fn pull_request(spec: &ContainerSpec, image: v1::ImageSpec) -> v1::PullImageRequest {
+fn pull_request(
+    spec: &ContainerSpec,
+    image: v1::ImageSpec,
+    sandbox: Option<&v1::PodSandboxConfig>,
+) -> v1::PullImageRequest {
     v1::PullImageRequest {
         image: Some(image),
         auth: spec.pull_auth.as_ref().map(|a| v1::AuthConfig {
@@ -833,7 +852,7 @@ fn pull_request(spec: &ContainerSpec, image: v1::ImageSpec) -> v1::PullImageRequ
             server_address: a.server.clone(),
             ..Default::default()
         }),
-        sandbox_config: None,
+        sandbox_config: sandbox.cloned(),
     }
 }
 
@@ -980,18 +999,14 @@ impl ContainerRuntime for CriBackend {
     }
 
     async fn start(&self, spec: &ContainerSpec) -> Result<ContainerStatus, KubeletError> {
-        let (key, sandbox_id) = self.sandbox_for(spec).await?;
-        let (image_ref, image) = self.ensure_image(spec).await?;
+        let (key, sandbox) = self.sandbox_for(spec).await?;
+        let (image_ref, image) = self.ensure_image(spec, &sandbox).await?;
         verify_non_root(&spec.confinement, image.as_ref())?;
         let cfg = self.container_config(spec, image_ref)?;
 
         let mut rt = self.runtime().await?;
         let created = rt
-            .create_container(v1::CreateContainerRequest {
-                pod_sandbox_id: sandbox_id,
-                config: Some(cfg),
-                sandbox_config: None,
-            })
+            .create_container(create_request(&sandbox, cfg))
             .await
             .map_err(|e| KubeletError::Backend(format!("CreateContainer: {e}")))?
             .into_inner();
@@ -1551,8 +1566,24 @@ mod tests {
 
     #[test]
     fn the_pull_auth_gap_is_declared_iff_the_credential_is_dropped() {
-        let req = pull_request(&audit_spec(), v1::ImageSpec::default());
+        let req = pull_request(&audit_spec(), v1::ImageSpec::default(), None);
         assert_eq!(req.auth.is_none(), UNSUPPORTED.contains(&CriGap::PullAuth));
+    }
+
+    #[test]
+    fn create_container_and_pull_image_carry_the_config_run_pod_sandbox_got() {
+        let spec = audit_spec();
+        let key = PodKey::of(&spec.pod);
+        let sandbox = Sandbox {
+            id: "sb".into(),
+            ip: None,
+            config: sandbox_config(&key, &spec, ""),
+        };
+        let create = create_request(&sandbox, v1::ContainerConfig::default());
+        assert_eq!(create.pod_sandbox_id, "sb");
+        assert_eq!(create.sandbox_config.as_ref(), Some(&sandbox.config));
+        let pull = pull_request(&spec, v1::ImageSpec::default(), Some(&sandbox.config));
+        assert_eq!(pull.sandbox_config.as_ref(), Some(&sandbox.config));
     }
 
     #[test]
