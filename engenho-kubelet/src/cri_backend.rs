@@ -130,7 +130,6 @@ impl std::fmt::Display for CriGap {
 /// field against `ContainerConfig` and `PodSandboxConfig`. `network_aliases`
 /// and `host_add` are podman-network concepts CRI has no field for.
 pub const UNSUPPORTED: &[CriGap] = &[
-    CriGap::WorkingDir,
     CriGap::Stdio,
     CriGap::TerminationGrace,
     CriGap::Logs,
@@ -562,6 +561,7 @@ impl CriBackend {
             // Relative to the sandbox's log_directory — the contract that makes
             // `logs()` able to find anything at all.
             log_path,
+            working_dir: spec.working_dir.clone().unwrap_or_default(),
             linux: Some(v1::LinuxContainerConfig {
                 resources: linux_resources(&spec.resources),
                 security_context: Some(lower_confinement(&spec.confinement)?),
