@@ -130,7 +130,6 @@ impl std::fmt::Display for CriGap {
 /// field against `ContainerConfig` and `PodSandboxConfig`. `network_aliases`
 /// and `host_add` are podman-network concepts CRI has no field for.
 pub const UNSUPPORTED: &[CriGap] = &[
-    CriGap::Logs,
     CriGap::HostNamespaces,
     CriGap::HostPorts,
     CriGap::Dns,
@@ -776,15 +775,23 @@ fn pull_request(_spec: &ContainerSpec, image: v1::ImageSpec) -> v1::PullImageReq
 
 /// Read a container's log file, as the runtime wrote it, into the text
 /// `kubectl logs` prints.
+///
+/// The runtime writes CRI records, the format [`crate::cri_log`] renders,
+/// so the cursor a follow resumes from is a byte offset into the file and
+/// always a record boundary.
 fn read_log_file(
     path: &std::path::Path,
-    _opts: &LogOptions,
-    _ended: bool,
+    opts: &LogOptions,
+    ended: bool,
 ) -> Result<crate::backend::LogRead, KubeletError> {
-    Err(KubeletError::Backend(format!(
-        "CRI log reading is not implemented: the log is at {} (pending-cri: logs)",
-        path.display()
-    )))
+    let from = opts.from_byte.unwrap_or(0);
+    let bytes = crate::cri_log::read_from(path, from)
+        .map_err(|e| KubeletError::Backend(format!("read {}: {e}", path.display())))?;
+    let rendered = crate::cri_log::render(&bytes, opts.render(), ended);
+    Ok(crate::backend::LogRead {
+        text: rendered.text,
+        cursor: from + u64::try_from(rendered.consumed).unwrap_or(u64::MAX),
+    })
 }
 
 /// Lower CRI's `ContainerStatus` onto the trait's.

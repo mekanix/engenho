@@ -185,6 +185,21 @@ struct Line<'a> {
     terminated: bool,
 }
 
+/// The bytes of the log file at `path` from `offset` on; an offset past the
+/// end reads as nothing, as a follow that caught up does.
+///
+/// # Errors
+/// The file cannot be opened or read.
+pub fn read_from(path: &std::path::Path, offset: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(offset.min(len)))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Render the records in `buf`, which starts on a record boundary.
 ///
 /// A line is printed once its `F` record has been read. While one is still

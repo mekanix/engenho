@@ -1548,16 +1548,6 @@ impl NativeBackend {
     }
 }
 
-fn read_log_from(path: &Path, offset: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
-    file.seek(SeekFrom::Start(offset.min(len)))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
 #[async_trait::async_trait]
 impl ContainerRuntime for NativeBackend {
     fn name(&self) -> &'static str {
@@ -1956,7 +1946,7 @@ impl ContainerRuntime for NativeBackend {
                 .is_ok();
         }
         let from = opts.from_byte.unwrap_or(0);
-        let bytes = read_log_from(&path, from).map_err(|e| NativeError::Log {
+        let bytes = crate::cri_log::read_from(&path, from).map_err(|e| NativeError::Log {
             path: path.clone(),
             detail: e.to_string(),
         })?;
@@ -2155,10 +2145,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("c.log");
         std::fs::write(&path, "one\ntwo\n").unwrap();
-        assert_eq!(read_log_from(&path, 0).unwrap(), b"one\ntwo\n");
-        assert_eq!(read_log_from(&path, 4).unwrap(), b"two\n");
-        assert_eq!(read_log_from(&path, 8).unwrap(), b"");
-        assert_eq!(read_log_from(&path, 99).unwrap(), b"");
+        assert_eq!(crate::cri_log::read_from(&path, 0).unwrap(), b"one\ntwo\n");
+        assert_eq!(crate::cri_log::read_from(&path, 4).unwrap(), b"two\n");
+        assert_eq!(crate::cri_log::read_from(&path, 8).unwrap(), b"");
+        assert_eq!(crate::cri_log::read_from(&path, 99).unwrap(), b"");
     }
 
     fn spec(image: &str, command: &[&str]) -> ContainerSpec {
