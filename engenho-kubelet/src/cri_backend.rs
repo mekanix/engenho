@@ -130,7 +130,6 @@ impl std::fmt::Display for CriGap {
 /// field against `ContainerConfig` and `PodSandboxConfig`. `network_aliases`
 /// and `host_add` are podman-network concepts CRI has no field for.
 pub const UNSUPPORTED: &[CriGap] = &[
-    CriGap::TerminationGrace,
     CriGap::Logs,
     CriGap::HostNamespaces,
     CriGap::HostPorts,
@@ -242,6 +241,9 @@ pub struct CriBackend {
     /// Which sandbox each container id belongs to, so `remove` can drop a
     /// sandbox whose last container is gone.
     container_pod: Mutex<BTreeMap<String, PodKey>>,
+    /// Each started container's `terminationGracePeriodSeconds`, which
+    /// `StopContainer` is sent as its timeout.
+    grace: Mutex<BTreeMap<String, crate::backend::TerminationGrace>>,
     /// `(host, port)` injected into every container as the
     /// `KUBERNETES_SERVICE_*` block.
     ///
@@ -282,6 +284,7 @@ impl CriBackend {
                     channel: OnceCell::new(),
                     sandboxes: Mutex::new(BTreeMap::new()),
                     container_pod: Mutex::new(BTreeMap::new()),
+                    grace: Mutex::new(BTreeMap::new()),
                     kubernetes_service: None,
                 });
             }
@@ -393,16 +396,29 @@ impl CriBackend {
     }
 
     /// Record a started container against its pod.
-    async fn track(&self, container_id: &str, key: PodKey, _spec: &ContainerSpec) {
+    async fn track(&self, container_id: &str, key: PodKey, spec: &ContainerSpec) {
         self.container_pod
             .lock()
             .await
             .insert(container_id.to_string(), key);
+        self.grace
+            .lock()
+            .await
+            .insert(container_id.to_string(), spec.termination_grace);
     }
 
-    /// The `StopContainer` timeout for a container, in seconds.
-    async fn stop_timeout(&self, _container_id: &str) -> i64 {
-        30
+    /// The `StopContainer` timeout for a container, in seconds: the pod's
+    /// grace, or upstream's default for a container this backend did not
+    /// start.
+    async fn stop_timeout(&self, container_id: &str) -> i64 {
+        let grace = self
+            .grace
+            .lock()
+            .await
+            .get(container_id)
+            .copied()
+            .unwrap_or_default();
+        i64::try_from(grace.duration().as_secs()).unwrap_or(i64::MAX)
     }
 
     /// Stop and remove every sandbox that no longer has a tracked container.
@@ -980,6 +996,7 @@ impl ContainerRuntime for CriBackend {
             .await
             .map_err(|e| KubeletError::Backend(format!("RemoveContainer: {e}")))?;
         self.container_pod.lock().await.remove(container_id);
+        self.grace.lock().await.remove(container_id);
         Ok(())
     }
 
@@ -1069,6 +1086,7 @@ mod tests {
             channel: OnceCell::new(),
             sandboxes: Mutex::new(BTreeMap::new()),
             container_pod: Mutex::new(BTreeMap::new()),
+            grace: Mutex::new(BTreeMap::new()),
             kubernetes_service: None,
         }
     }
