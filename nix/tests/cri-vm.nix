@@ -6,7 +6,26 @@ let
     name = "docker.io/library/conformance";
     tag = "1";
     copyToRoot = pkgs.buildEnv { name = "conformance-root"; paths = [ pkgs.busybox ]; pathsToLink = [ "/bin" ]; };
-    config.Cmd = [ "/bin/sh" ];
+    config = {
+      Cmd = [ "/bin/sh" ];
+      Env = [ "PATH=/bin" ];
+    };
+  };
+
+  pauseRef = "registry.k8s.io/pause:3.10.2";
+
+  pause = pkgs.dockerTools.buildImage {
+    name = "registry.k8s.io/pause";
+    tag = "3.10.2";
+    copyToRoot = pkgs.buildEnv {
+      name = "pause-root";
+      paths = [
+        pkgs.pkgsStatic.busybox
+        (pkgs.writeTextFile { name = "pause"; destination = "/bin/pause"; executable = true; text = "#!/bin/sh\nexec sleep 2147483647\n"; })
+      ];
+      pathsToLink = [ "/bin" ];
+    };
+    config.Entrypoint = [ "/bin/pause" ];
   };
 
   probe = lib.concatStringsSep "; " [
@@ -108,12 +127,16 @@ let
       before = [ "engenho-daemon.service" ];
       requiredBy = [ "engenho-daemon.service" ];
       serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
-      script = "${pkgs.containerd}/bin/ctr -n k8s.io images import ${image}";
+      script = lib.concatMapStringsSep "\n" (i: "${pkgs.containerd}/bin/ctr -n k8s.io images import ${i}") [ image pause ];
     };
   };
 
   crio = {
-    virtualisation.cri-o.enable = true;
+    virtualisation.cri-o = {
+      enable = true;
+      pauseImage = pauseRef;
+      pauseCommand = "/bin/pause";
+    };
     systemd.services.conformance-image = {
       wantedBy = [ "multi-user.target" ];
       after = [ "crio.service" ];
@@ -121,7 +144,10 @@ let
       before = [ "engenho-daemon.service" ];
       requiredBy = [ "engenho-daemon.service" ];
       serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
-      script = "${pkgs.skopeo}/bin/skopeo --insecure-policy copy docker-archive:${image} containers-storage:docker.io/library/conformance:1";
+      script = lib.concatStringsSep "\n" [
+        "${pkgs.skopeo}/bin/skopeo --insecure-policy copy docker-archive:${image} containers-storage:docker.io/library/conformance:1"
+        "${pkgs.skopeo}/bin/skopeo --insecure-policy copy docker-archive:${pause} containers-storage:${pauseRef}"
+      ];
     };
   };
 in
