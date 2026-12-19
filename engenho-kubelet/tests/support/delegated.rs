@@ -69,6 +69,7 @@ pub fn delegated_unit(root: &Path) -> PathBuf {
     std::fs::write(unit.join("cgroup.controllers"), "cpu io memory pids").unwrap();
     std::fs::write(unit.join("cgroup.subtree_control"), "").unwrap();
     std::fs::write(unit.join("cgroup.procs"), std::process::id().to_string()).unwrap();
+    #[cfg(target_os = "linux")]
     rustix::fs::setxattr(
         unit.as_path(),
         "user.delegate",

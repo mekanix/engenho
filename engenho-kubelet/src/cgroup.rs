@@ -499,17 +499,22 @@ impl CgroupFs for HostFs {
     }
 
     fn delegation_marked(&self, path: &Path) -> io::Result<bool> {
-        let target = self.root.resolve(path);
-        for marker in DELEGATION_MARKERS {
-            let mut value = [0_u8; 8];
-            match rustix::fs::getxattr(target.as_path(), marker, &mut value[..]) {
-                Ok(len) if value[..len] == *b"1" => return Ok(true),
-                Err(rustix::io::Errno::NOENT) => {
-                    return Err(rustix::io::Errno::NOENT.into());
+        #[cfg(target_os = "linux")]
+        {
+            let target = self.root.resolve(path);
+            for marker in DELEGATION_MARKERS {
+                let mut value = [0_u8; 8];
+                match rustix::fs::getxattr(target.as_path(), marker, &mut value[..]) {
+                    Ok(len) if value[..len] == *b"1" => return Ok(true),
+                    Err(rustix::io::Errno::NOENT) => {
+                        return Err(rustix::io::Errno::NOENT.into());
+                    }
+                    Ok(_) | Err(_) => {}
                 }
-                Ok(_) | Err(_) => {}
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = path;
         Ok(false)
     }
 
@@ -1004,6 +1009,7 @@ mod tests {
         root: PathBuf,
         log: Arc<Mutex<Vec<Op>>>,
         lie: Option<(&'static str, &'static str)>,
+        delegated: bool,
     }
 
     impl Kernel {
@@ -1024,7 +1030,7 @@ mod tests {
                 .any(|t| t.trim_start_matches('+') == controller)
         }
 
-        fn on(root: &Path) -> (Self, Arc<Mutex<Vec<Op>>>) {
+        fn on(root: &Path, delegated: bool) -> (Self, Arc<Mutex<Vec<Op>>>) {
             let log = Arc::new(Mutex::new(Vec::new()));
             (
                 Self {
@@ -1032,6 +1038,7 @@ mod tests {
                     root: root.to_path_buf(),
                     log: Arc::clone(&log),
                     lie: None,
+                    delegated,
                 },
                 log,
             )
@@ -1173,7 +1180,11 @@ mod tests {
         }
 
         fn delegation_marked(&self, path: &Path) -> io::Result<bool> {
-            self.host.delegation_marked(path)
+            if self.on_disk(path).exists() {
+                Ok(self.delegated)
+            } else {
+                Err(rustix::io::Errno::NOENT.into())
+            }
         }
 
         fn open_procs(&self, path: &Path) -> io::Result<std::fs::File> {
@@ -1183,12 +1194,16 @@ mod tests {
 
     struct Node {
         dir: tempfile::TempDir,
+        delegated: bool,
     }
 
     impl Node {
         fn new(membership: &str, controllers: &str, procs: &str, marker: Option<&[u8]>) -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let node = Self { dir };
+            let node = Self {
+                dir,
+                delegated: marker == Some(b"1"),
+            };
             let unit = node.path(UNIT);
             std::fs::create_dir_all(&unit).unwrap();
             std::fs::create_dir_all(node.path("/proc/self")).unwrap();
@@ -1196,6 +1211,7 @@ mod tests {
             std::fs::write(unit.join(CONTROLLERS), controllers).unwrap();
             std::fs::write(unit.join(SUBTREE_CONTROL), "").unwrap();
             std::fs::write(unit.join(PROCS), procs).unwrap();
+            #[cfg(target_os = "linux")]
             if let Some(value) = marker {
                 rustix::fs::setxattr(
                     unit.as_path(),
@@ -1205,6 +1221,8 @@ mod tests {
                 )
                 .unwrap();
             }
+            #[cfg(not(target_os = "linux"))]
+            let _ = marker;
             node
         }
 
@@ -1229,7 +1247,7 @@ mod tests {
         }
 
         fn kernel(&self) -> (Box<dyn CgroupFs>, Arc<Mutex<Vec<Op>>>) {
-            let (kernel, log) = Kernel::on(self.dir.path());
+            let (kernel, log) = Kernel::on(self.dir.path(), self.delegated);
             (Box::new(kernel), log)
         }
 
@@ -1726,7 +1744,7 @@ mod tests {
     #[test]
     fn a_value_the_kernel_reads_back_differently_is_a_readback_error_and_no_leaf_is_left() {
         let node = Node::delegated();
-        let (kernel, _) = Kernel::on(node.dir.path());
+        let (kernel, _) = Kernel::on(node.dir.path(), node.delegated);
         let tree = CgroupTree::adopt(Box::new(Kernel {
             lie: Some(("cpu.max", "max 100000")),
             ..kernel
@@ -1835,6 +1853,7 @@ mod tests {
         assert!(node.path(&format!("{UNIT}/{WORKLOADS}/held")).exists());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_delegation_marker_is_the_xattr_and_only_a_one_counts() {
         let dir = tempfile::tempdir().unwrap();
@@ -1859,6 +1878,14 @@ mod tests {
             assert_eq!(fs.delegation_marked(&host).unwrap(), want, "{name}");
         }
         assert!(fs.delegation_marked(Path::new("/absent")).is_err());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn off_linux_no_delegation_marker_is_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = HostFs::at(HostRoot::at(dir.path()));
+        assert!(!fs.delegation_marked(Path::new("/")).unwrap());
     }
 
     #[test]

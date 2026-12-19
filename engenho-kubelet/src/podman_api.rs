@@ -349,8 +349,15 @@ pub struct CreateResponse {
     #[serde(rename = "Id")]
     pub id: String,
     /// Non-fatal warnings podman attached.
-    #[serde(rename = "Warnings", default)]
+    #[serde(rename = "Warnings", default, deserialize_with = "null_warnings")]
     pub warnings: Vec<String>,
+}
+
+fn null_warnings<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<String>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// The slice of `GET /containers/{id}/json` engenho reads.
@@ -2434,6 +2441,14 @@ mod tests {
             }),
         };
         assert_eq!(r.pod_ip().as_deref(), Some("10.89.1.7"));
+    }
+
+    #[test]
+    fn create_deserialises_null_warnings_as_no_warnings() {
+        let raw = r#"{"Id":"deadbeef","Warnings":null}"#;
+        let response: CreateResponse = serde_json::from_str(raw).expect("create must parse");
+        assert_eq!(response.id, "deadbeef");
+        assert!(response.warnings.is_empty());
     }
 
     #[test]
