@@ -618,8 +618,8 @@ impl CgroupTree {
         plan: &CgroupPlan,
     ) -> Result<PreparedLeaf, CgroupError> {
         let parent = Self::slice_dir(slice);
-        match self.fs.read(&parent.join(CONTROLLERS)) {
-            Ok(_) => {}
+        let available = match self.fs.read(&parent.join(CONTROLLERS)) {
+            Ok(available) => available,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Err(CgroupError::SliceAbsent {
                     slice: slice.name().to_string(),
@@ -627,6 +627,20 @@ impl CgroupTree {
                 });
             }
             Err(e) => return Err(CgroupError::io(CgroupOp::Read, &parent, &e)),
+        };
+        let enable = Enable(
+            self.controllers
+                .iter()
+                .copied()
+                .filter(|c| available.split_whitespace().any(|a| a == *c))
+                .collect(),
+        );
+        if !enable.0.is_empty() {
+            write(
+                self.fs.as_ref(),
+                &parent.join(SUBTREE_CONTROL),
+                &enable.to_string(),
+            )?;
         }
         let dir = parent.join([PLACED_PREFIX, name].concat());
         ensure_dir(self.fs.as_ref(), &dir)?;
@@ -993,6 +1007,23 @@ mod tests {
     }
 
     impl Kernel {
+        fn enabled_above(&self, dir: &Path, knob: &str) -> bool {
+            let Some((controller, _)) = knob.split_once('.') else {
+                return true;
+            };
+            if controller == "cgroup" {
+                return true;
+            }
+            let Some(parent) = dir.parent() else {
+                return true;
+            };
+            self.host
+                .read(&parent.join(SUBTREE_CONTROL))
+                .unwrap_or_default()
+                .split_whitespace()
+                .any(|t| t.trim_start_matches('+') == controller)
+        }
+
         fn on(root: &Path) -> (Self, Arc<Mutex<Vec<Op>>>) {
             let log = Arc::new(Mutex::new(Vec::new()));
             (
@@ -1076,6 +1107,9 @@ mod tests {
                     procs.push_str(value.trim());
                     procs.push('\n');
                     procs
+                }
+                knob if !self.enabled_above(dir, knob) => {
+                    return Err(rustix::io::Errno::ACCESS.into());
                 }
                 "memory.max" | "memory.min" => {
                     let bytes: u64 = value
@@ -1596,6 +1630,10 @@ mod tests {
         assert_eq!(node.read(&format!("{leaf}/memory.max")), "67108864");
         assert_eq!(node.read(&format!("{leaf}/memory.oom.group")), "1");
         assert_eq!(node.read(&format!("{leaf}/cpu.max")), "25000 100000");
+        assert_eq!(
+            node.read("/sys/fs/cgroup/system.slice/system-build.slice/cgroup.subtree_control"),
+            "+cpu +memory +pids"
+        );
         assert!(
             !node
                 .path(&format!("{UNIT}/{WORKLOADS}/default_regen_regen"))
@@ -1607,6 +1645,25 @@ mod tests {
             tree.leaf("default_regen_regen"),
             Path::new(UNIT).join(WORKLOADS).join("default_regen_regen")
         );
+    }
+
+    #[test]
+    fn a_slice_whose_controllers_systemd_cleared_is_enabled_again_for_the_next_leaf() {
+        let node = Node::delegated();
+        let slice_dir =
+            node.path("/sys/fs/cgroup/system.slice/system-build.slice/system-build-lab.slice");
+        std::fs::create_dir_all(&slice_dir).unwrap();
+        std::fs::write(slice_dir.join(CONTROLLERS), "cpuset cpu io memory pids").unwrap();
+        std::fs::write(slice_dir.join(SUBTREE_CONTROL), "").unwrap();
+        let tree = node.adopt().0.unwrap();
+        let slice = SliceName::parse("system-build-lab.slice").unwrap();
+        let declared = serde_json::json!({ "limits": { "memory": "64Mi" } });
+        tree.prepare_in(&slice, "default_a_a", &plan(&declared)).unwrap();
+        tree.release("default_a_a").unwrap();
+        std::fs::write(slice_dir.join(SUBTREE_CONTROL), "").unwrap();
+        tree.prepare_in(&slice, "default_b_b", &plan(&declared)).unwrap();
+        let leaf = "/sys/fs/cgroup/system.slice/system-build.slice/system-build-lab.slice/engenho-workload-default_b_b";
+        assert_eq!(node.read(&format!("{leaf}/memory.max")), "67108864");
     }
 
     #[test]
